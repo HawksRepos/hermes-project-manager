@@ -220,8 +220,17 @@ const fetchDiff = (name, file) =>
 const fetchCommitDiff = (name, sha) =>
   door()(`${proj(name)}/commits/${encodeURIComponent(sha)}/diff`)
 
-/** The newest commits of every project; the pane filters them client side. */
-const fetchActivity = (limit = 100) => door()(`/activity?limit=${limit}`)
+/** The newest commits of every project. The filters go to the server, which
+ *  applies them before its cap, so a rare type or a quiet repo is not lost
+ *  behind newer commits. A filter that is not set is left out of the URL. */
+const fetchActivity = (limit = 100, { types = [], repo = '' } = {}) => {
+  const query = [`limit=${limit}`]
+
+  if (types.length) query.push(`type=${types.map(encodeURIComponent).join(',')}`)
+  if (repo) query.push(`repo=${encodeURIComponent(repo)}`)
+
+  return door()(`/activity?${query.join('&')}`)
+}
 
 /** stage | unstage | discard — all three take {filepath} and return FileOpResponseDTO. */
 const fileOp = (name, action, file) =>
@@ -2845,23 +2854,41 @@ const storedActivityFilters = storage => {
 /** The Activity tab: the newest commits of all projects. GET requests only.
  *  Mounted only while it is shown, so it polls only then. */
 function ActivityView({ storage, refetchInterval }) {
+  const [filters, setFilters] = useState(() => storedActivityFilters(storage))
+  // The filters are part of the query: the server applies them before its cap.
+  const askedTypes = [...filters.types].sort()
   // Reading dataUpdatedAt makes React Query re-render on every poll, also when
   // the commits are the same, so the ages and the highlight do not go stale.
   const { data, isPending, error, dataUpdatedAt: _tick } = useQuery({
-    queryKey: [...PM_QUERY_ROOT, 'activity'],
-    queryFn: () => fetchActivity(100),
+    queryKey: [...PM_QUERY_ROOT, 'activity', askedTypes.join(','), filters.repo],
+    queryFn: () => fetchActivity(100, { types: askedTypes, repo: filters.repo }),
     refetchInterval
   })
-  const [filters, setFilters] = useState(() => storedActivityFilters(storage))
+  // The last answer stays on screen while a changed filter is fetched, and the
+  // types seen so far stay on offer, so a filtered list can be widened again.
+  const [kept, setKept] = useState({ data: undefined, seen: [] })
   const diff = useCommitDiff()
 
-  const commits = data?.commits ?? []
-  const failed = data?.failed ?? []
+  useEffect(() => {
+    if (!data) return
+
+    setKept(prev => {
+      const seen = [...new Set([...prev.seen, ...(data.commits ?? []).map(commit => commit.type).filter(Boolean)])].sort()
+
+      return { data, seen: seen.join() === prev.seen.join() ? prev.seen : seen }
+    })
+  }, [data])
+
+  const answer = data ?? kept.data
+  const commits = answer?.commits ?? []
+  const failed = answer?.failed ?? []
   // Stored filters stay on offer when the data no longer has them, so they
   // can be switched off.
-  const types = [...new Set([...commits.map(commit => commit.type).filter(Boolean), ...filters.types])].sort()
-  const repos = [...new Set([...(data?.repos ?? []), ...(filters.repo ? [filters.repo] : [])])]
+  const types = [...new Set([...kept.seen, ...commits.map(commit => commit.type).filter(Boolean), ...filters.types])].sort()
+  const repos = [...new Set([...(answer?.repos ?? []), ...(filters.repo ? [filters.repo] : [])])]
   const filtering = filters.types.length > 0 || filters.repo !== ''
+  // The server has filtered already; this keeps the rows right in the moment
+  // before the answer for a changed filter arrives.
   const shown = commits.filter(
     commit =>
       (filters.types.length === 0 || filters.types.includes(commit.type)) && (!filters.repo || commit.repo === filters.repo)
@@ -2946,10 +2973,10 @@ function ActivityView({ storage, refetchInterval }) {
         : null
     ),
     error ? createElement('p', { className: 'text-xs text-destructive', role: 'alert' }, errorText(error)) : null,
-    isPending ? note('Loading activity…') : null,
+    isPending && !answer ? note('Loading activity…') : null,
     failed.length ? note(`Could not read: ${failed.join(', ')}`) : null,
-    !isPending && !error && commits.length === 0 ? note('No activity yet.') : null,
-    commits.length > 0 && shown.length === 0 ? note('No commits match the filters.') : null,
+    !isPending && !error && commits.length === 0 ? note(filtering ? 'No commits match the filters.' : 'No activity yet.') : null,
+    !isPending && commits.length > 0 && shown.length === 0 ? note('No commits match the filters.') : null,
     shown.length ? createElement('ul', { className: 'space-y-0.5 text-xs' }, shown.map(row)) : null
   )
 }

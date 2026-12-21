@@ -199,6 +199,82 @@ def test_type_filter(two_repos, monkeypatch, types, expected):
     assert body["repos"] == ["alpha", "beta"]
 
 
+def _minute(n: int) -> str:
+    return f"2026-01-01T12:{n:02d}:00+00:00"
+
+
+def test_rare_type_behind_more_than_limit_newer_commits_is_found(tmp_path, monkeypatch):
+    """The type filter runs before the per-repo cap, not after it."""
+    busy = [(_minute(0), "request: the one agent change")]
+    busy += [(_minute(n), f"routine: tick {n}") for n in range(1, 13)]
+    projects = {
+        "busy": _make_repo(tmp_path, "busy", busy),
+        "quiet": _make_repo(tmp_path, "quiet", [(_day(1), "feat: quiet one")]),
+    }
+    client = _client(monkeypatch, projects)
+
+    # Without a filter the 5 newest are all timer commits.
+    assert {c["type"] for c in _get(client, limit=5)["commits"]} == {"routine"}
+    # With one, the old request is still returned although 12 newer commits sit on it.
+    assert _subjects(_get(client, limit=5, type="request")) == ["request: the one agent change"]
+    # The quiet repo is also found through the repo filter.
+    assert _subjects(_get(client, limit=5, repo="quiet")) == ["feat: quiet one"]
+    # The cap counts matching commits: 5 of the 12 timer commits, newest first.
+    got = _subjects(_get(client, limit=5, type="routine"))
+    assert got == [f"routine: tick {n}" for n in range(12, 7, -1)]
+
+
+def test_other_type_behind_more_than_limit_typed_commits_is_found(tmp_path, monkeypatch):
+    commits = [(_minute(0), "Merge branch main")]
+    commits += [(_minute(n), f"fix: f{n}") for n in range(1, 8)]
+    client = _client(monkeypatch, {"r": _make_repo(tmp_path, "r", commits)})
+
+    assert _subjects(_get(client, limit=3, type="other")) == ["Merge branch main"]
+    both = _subjects(_get(client, limit=3, type="other,fix"))
+    assert both == ["fix: f7", "fix: f6", "fix: f5"]
+
+
+def test_type_filter_matches_scope_bang_and_case(tmp_path, monkeypatch):
+    commits = [
+        (_minute(1), "Fix(core)!: breaking"),
+        (_minute(2), "fix: plain"),
+        (_minute(3), "fixes: not a type"),
+        (_minute(4), "feat: other type"),
+    ]
+    client = _client(monkeypatch, {"r": _make_repo(tmp_path, "r", commits)})
+
+    assert _subjects(_get(client, type="fix")) == ["fix: plain", "Fix(core)!: breaking"]
+
+
+def test_type_filter_ignores_a_matching_body_line(tmp_path, monkeypatch):
+    """git --grep also sees body lines; they must not count as the type."""
+    repo = _make_repo(tmp_path, "r", [(_minute(1), "request: real")])
+    for n in range(2, 6):
+        _git("commit", "--allow-empty", "-m", f"wip: w{n}", "-m", "request: only in the body",
+             cwd=repo, date=_minute(n))
+    client = _client(monkeypatch, {"r": repo})
+
+    assert _subjects(_get(client, limit=2, type="request")) == ["request: real"]
+
+
+def test_type_filter_passes_only_vocabulary_names_to_git(two_repos, monkeypatch):
+    calls = _spy_run_git(monkeypatch)
+    body = _get(_client(monkeypatch, two_repos), type="fix,.*,--output=x")
+
+    assert _subjects(body) == ["fix: b2"]
+    patterns = [a for argv in calls for a in argv if a.startswith("--grep=")]
+    assert patterns and all(".*" not in p and "output" not in p for p in patterns), patterns
+    assert all("-E" in argv and "-i" in argv for argv in calls)
+
+
+def test_unfiltered_scan_still_uses_the_plain_limit(two_repos, monkeypatch):
+    calls = _spy_run_git(monkeypatch)
+    _get(_client(monkeypatch, two_repos), limit=7)
+
+    assert all(argv[argv.index("-n") + 1] == "7" for argv in calls)
+    assert not any(a.startswith("--grep=") for argv in calls for a in argv)
+
+
 @pytest.mark.parametrize(
     "repo, expected",
     [

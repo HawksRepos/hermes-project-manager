@@ -415,6 +415,22 @@ const ACTIVITY = {
   skipped: 0
 }
 
+// What the server does with ?type= and ?repo=: it filters, the pane does not
+// have to. "other" is a commit without a type, as in the backend.
+function serverActivity(path) {
+  const params = new URL(path, 'http://x').searchParams
+  const types = (params.get('type') ?? '').split(',').filter(Boolean)
+  const repos = (params.get('repo') ?? '').split(',').filter(Boolean)
+
+  return {
+    ...ACTIVITY,
+    commits: ACTIVITY.commits.filter(
+      commit =>
+        (!types.length || types.includes(commit.type ?? 'other')) && (!repos.length || repos.includes(commit.repo))
+    )
+  }
+}
+
 // The contract error the worktree routes answer with — the REST door re-throws
 // it as `400: {json}`, and the code is the actionable half.
 const WORKTREE_DIRTY_ERROR =
@@ -445,7 +461,7 @@ function defaultResponder(path, opts) {
     if (path.endsWith('/branches')) return PROJECT_BRANCHES
     if (path.endsWith('/commits')) return COMMITS
     if (path === '/watch-paths') return WATCH_PATHS
-    if (path.startsWith('/activity?')) return ACTIVITY
+    if (path.startsWith('/activity?')) return serverActivity(path)
     if (path.startsWith('/watch-paths/suggest')) return { suggestions: [] }
 
     return {}
@@ -1924,7 +1940,11 @@ const ACTIVITY_PATH = '/activity?limit=100'
 const PANE_PROJECTS_KEY = 'pm/projects/pane'
 const tab = label => [...container.querySelectorAll('[role="tab"]')].find(node => node.textContent === label)
 const selectedTab = () => container.querySelector('[role="tab"][aria-selected="true"]')?.textContent
-const askedKeys = () => new Set(queries.map(config => config.queryKey.join('/')))
+// The activity query key also holds the filters; the tests only care about the root.
+const askedKeys = () =>
+  new Set(queries.map(config => (config.queryKey[1] === 'activity' ? 'pm/activity' : config.queryKey.join('/'))))
+const activityQueries = () => queries.filter(config => config.queryKey[1] === 'activity')
+const activityCalls = () => restLog.filter(call => call.method === 'GET' && call.path.startsWith('/activity?')).map(call => call.path)
 const activityRows = () => [...container.querySelectorAll('li')]
 const rowSubjects = () => activityRows().map(row => row.querySelector('.pm-fade').textContent)
 const subjectsOf = (...indexes) => indexes.map(i => ACTIVITY.commits[i].subject)
@@ -1967,7 +1987,7 @@ await scenario('O: Projects is the default tab, and only the shown tab is querie
 await scenario('O: Activity polls at the pane interval and stops when it is left or unmounted', async () => {
   await mountActivity({ paneRefreshSeconds: 60 })
 
-  assert.equal(queries.find(config => config.queryKey.join('/') === 'pm/activity').refetchInterval, 60_000)
+  assert.equal(activityQueries()[0].refetchInterval, 60_000)
   assert.ok(!askedKeys().has(PANE_PROJECTS_KEY), 'the projects query runs behind Activity')
 
   queries.length = 0
@@ -2125,8 +2145,86 @@ await scenario('O: type chips combine, the repo select narrows, Clear resets', a
 
   await choose(repoSelect(), 'alpha')
   assert.deepEqual(rowSubjects(), subjectsOf(0, 3))
-  assert.equal(callsTo('GET', ACTIVITY_PATH).length, 1, 'a filter sent a request')
   assertNoWrites()
+})
+
+await scenario('O: the filters are sent to the server and are part of the query key', async () => {
+  const asked = () => activityCalls()
+  const keyOf = () => JSON.stringify(activityQueries().at(-1).queryKey)
+
+  await mountActivity()
+  assert.deepEqual(asked(), [ACTIVITY_PATH])
+  const unfiltered = keyOf()
+
+  await click(filterChip('fix'))
+  assert.equal(asked().at(-1), `${ACTIVITY_PATH}&type=fix`)
+  const fixKey = keyOf()
+
+  // The types are sent in one fixed order, whatever order they were picked in.
+  await click(filterChip('feat'))
+  assert.equal(asked().at(-1), `${ACTIVITY_PATH}&type=feat,fix`)
+  await click(filterChip('feat'))
+  await click(filterChip('docs'))
+  assert.equal(asked().at(-1), `${ACTIVITY_PATH}&type=docs,fix`)
+  await click(filterChip('docs'))
+  assert.equal(keyOf(), fixKey, 'the same filter has a different query key')
+
+  await choose(repoSelect(), 'gamma')
+  assert.equal(asked().at(-1), `${ACTIVITY_PATH}&type=fix&repo=gamma`)
+  assert.notEqual(keyOf(), fixKey, 'the repo is not in the query key')
+  assert.deepEqual(rowSubjects(), subjectsOf(4))
+
+  await click(byText('Clear'))
+  assert.equal(asked().at(-1), ACTIVITY_PATH)
+  assert.equal(keyOf(), unfiltered)
+  assert.deepEqual(rowSubjects(), ACTIVITY.commits.map(commit => commit.subject))
+  // The chips seen before stay on offer after a filtered read.
+  assert.deepEqual(filterChips().map(chip => chip.textContent), ['docs', 'feat', 'fix'])
+  assertNoWrites()
+})
+
+await scenario('O: a stored filter is sent on the first read', async () => {
+  await mountActivity({ activityFilters: { repo: 'beta', types: ['fix'] } })
+
+  assert.deepEqual(activityCalls(), [`${ACTIVITY_PATH}&type=fix&repo=beta`])
+  assert.deepEqual(rowSubjects(), subjectsOf(1))
+})
+
+await scenario('O: a rare type or a quiet repo behind newer commits is still shown', async () => {
+  // The unfiltered newest 100 hold only timer commits, as with a busy repo.
+  const [timer] = ACTIVITY.commits
+  const busy = Array.from({ length: 3 }, (_, i) => ({ ...timer, hash: `${i}`.repeat(40), short: `${i}`.repeat(7), subject: `routine: tick ${i}`, type: 'routine' }))
+  const request = { ...ACTIVITY.commits[1], subject: 'request: old agent change', type: 'request' }
+  const quiet = { ...ACTIVITY.commits[4], repo: 'quiet', subject: 'feat: quiet one', type: 'feat' }
+
+  stubs.set(`GET ${ACTIVITY_PATH}`, { ...ACTIVITY, commits: busy, repos: ['busy', 'quiet'] })
+  stubs.set(`GET ${ACTIVITY_PATH}&type=request`, { ...ACTIVITY, commits: [request], repos: ['busy', 'quiet'] })
+  stubs.set(`GET ${ACTIVITY_PATH}&repo=quiet`, { ...ACTIVITY, commits: [quiet], repos: ['busy', 'quiet'] })
+  await mountActivity()
+
+  assert.deepEqual(rowSubjects(), busy.map(commit => commit.subject))
+  assert.deepEqual(filterChips().map(chip => chip.textContent), ['routine'], 'no chip for request before it was seen')
+
+  await mountActivity({ activityFilters: { repo: '', types: ['request'] } })
+  assert.deepEqual(rowSubjects(), ['request: old agent change'])
+
+  await mountActivity()
+  await choose(repoSelect(), 'quiet')
+  assert.deepEqual(rowSubjects(), ['feat: quiet one'])
+  assert.ok(!text().includes('No commits match'), 'a quiet repo was reported as empty')
+})
+
+await scenario('O: a filter with no commits says so, and Clear brings the list back', async () => {
+  stubs.set(`GET ${ACTIVITY_PATH}&type=fix&repo=alpha`, { ...ACTIVITY, commits: [] })
+  await mountActivity()
+  await click(filterChip('fix'))
+  await choose(repoSelect(), 'alpha')
+
+  assert.ok(text().includes('No commits match the filters.'))
+  assert.ok(!text().includes('No activity yet.'))
+
+  await click(byText('Clear'))
+  assert.equal(rowSubjects().length, ACTIVITY.commits.length)
 })
 
 await scenario('O: the tab and the filters are stored and restored', async () => {

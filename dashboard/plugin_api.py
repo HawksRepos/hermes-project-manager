@@ -1907,6 +1907,10 @@ ACTIVITY_MAX_LIMIT = 200
 ACTIVITY_MAX_REPOS = 200
 ACTIVITY_CONCURRENCY = 8
 ACTIVITY_GIT_TIMEOUT = 5
+# With a type filter the per-repo cap counts matching commits only. This is the
+# most commits one repo may hand back to be post-checked (the grep is looser
+# than the parser: it also sees body lines, and cannot express "no type").
+ACTIVITY_FILTERED_WINDOW = 1000
 
 _COMMIT_TYPE_RE = re.compile(r"^\s*([A-Za-z]+)(\([^)]*\))?!?:")
 
@@ -1939,10 +1943,33 @@ def _csv_param(value: str | None) -> set[str]:
     return {part.strip() for part in (value or "").split(",") if part.strip()}
 
 
+def _type_grep(wanted_types: set[str]) -> str | None:
+    """An ERE for ``git log --grep -i -E`` that narrows to *wanted_types*.
+
+    ``None`` when it cannot narrow (no filter, or "other" is wanted: a commit
+    with no type has nothing to grep for). Only names from the fixed
+    vocabulary reach the pattern, so nothing user-typed is a regex.
+    """
+    if not wanted_types or "other" in wanted_types:
+        return None
+    known = sorted(wanted_types & ACTIVITY_COMMIT_TYPES)
+    if not known:
+        return None
+    return rf"^[[:space:]]*({'|'.join(known)})(\([^)]*\))?!?:"
+
+
 def _repo_activity(
-    repo: str, path: str | None, limit: int, since: datetime | None
+    repo: str,
+    path: str | None,
+    limit: int,
+    since: datetime | None,
+    wanted_types: set[str] | None = None,
 ) -> list[ActivityItem] | None:
     """Return the newest commits on any branch of one repo.
+
+    With *wanted_types*, only those commits count towards the cap: the filter
+    runs in git (and in the parser) before the cap, so a rare type is found
+    even behind many newer commits of another type.
 
     ``None`` means the repo could not be read. Never raises, so one broken
     repo cannot fail the whole feed.
@@ -1954,10 +1981,13 @@ def _repo_activity(
             "log",
             "--branches",
             "-n",
-            str(limit),
+            str(ACTIVITY_FILTERED_WINDOW if wanted_types else limit),
             "--no-color",
             "--format=%H%x1f%an%x1f%cI%x1f%s",
         ]
+        grep = _type_grep(wanted_types or set())
+        if grep is not None:
+            argv += ["-E", "-i", f"--grep={grep}"]
         if since is not None:
             argv.append(f"--since={since.isoformat()}")
         # cleanup_lock=False: a read-only log must never delete an index.lock
@@ -1977,6 +2007,8 @@ def _repo_activity(
             if len(parts) != 4:
                 continue
             sha, author, date, subject = parts
+            if wanted_types and (_commit_type(subject) or "other") not in wanted_types:
+                continue  # the grep also matches body lines
             items.append(
                 ActivityItem(
                     repo=repo,
@@ -1988,7 +2020,7 @@ def _repo_activity(
                     type=_commit_type(subject),
                 )
             )
-        return items
+        return items[:limit]
     except Exception as exc:
         log.warning("activity: cannot read repo %s: %s", repo, type(exc).__name__)
         return None
@@ -2035,7 +2067,7 @@ async def get_activity(
         async def _scan(name: str, path: str | None) -> list[ActivityItem] | None:
             async with semaphore:
                 return await asyncio.to_thread(
-                    _repo_activity, name, path, limit, since_dt
+                    _repo_activity, name, path, limit, since_dt, wanted_types
                 )
 
         results = await asyncio.gather(*(_scan(*project) for project in selected))

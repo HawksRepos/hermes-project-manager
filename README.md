@@ -35,7 +35,9 @@ coloured type chip taken from the subject's leading word (`feat:`, `fix:`,
 types; any other subject has no chip), the repo, the age and the subject on one
 faded line (hover for the full text, author and short hash). Commits younger
 than 10 minutes are highlighted. Click a row for its coloured commit diff. Filter
-by type chips and by repo; the filters and the chosen tab are remembered in
+by type chips and by repo. The pane sends the filters to the server, which applies
+them before its per-repo cap, so a rare type or a quiet repo is found even behind
+many newer commits. The filters and the chosen tab are remembered in
 `ctx.storage`. The Activity tab polls on the same interval as the Projects tab,
 only while it is shown. It is read-only: it runs `git log` and nothing else.
 
@@ -231,7 +233,7 @@ Mounted under `/api/plugins/project-manager` by Hermes; at the root standalone.
 | `POST` | `/projects/{name}/git/discard` | `{filepath}` | same; `deleted` true only when the file is gone |
 | `GET` | `/projects/{name}/git/diff?file=` | — | `{success, filepath, worktree_diff, staged_diff, binary, truncated, message}` |
 | `GET` | `/projects/{name}/commits/{sha}/diff` | — | `{success, sha, diff, truncated, message}`; read-only, `sha` is 7-40 hex characters |
-| `GET` | `/activity?limit=&since=&type=&repo=` | `limit` 1-200 (default 50), `since` ISO 8601, `type` and `repo` comma separated | `{commits: [{repo, hash, short, subject, author, date, type}], repos, failed, skipped, limit}`; read-only, newest first across all projects |
+| `GET` | `/activity?limit=&since=&type=&repo=` | `limit` 1-200 (default 50), `since` ISO 8601, `type` and `repo` comma separated (the cap applies after them: `limit` newest matching commits) | `{commits: [{repo, hash, short, subject, author, date, type}], repos, failed, skipped, limit}`; read-only, newest first across all projects |
 
 `worktree_diff` and `staged_diff` are snake_case on the wire, deliberately.
 
