@@ -10,6 +10,7 @@ Prefix: /project-manager (mount: /api/plugins/project-manager/)
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 import logging
@@ -1229,6 +1230,17 @@ class GitDiffResponseDTO(BaseModel):
     truncated: bool = Field(False, description="A diff hit MAX_DIFF_CHARS")
     message: str = Field("", description="Error summary (empty on success)")
 
+
+class GitCommitDiffResponseDTO(BaseModel):
+    """Response payload for GET /projects/{name}/commits/{sha}/diff."""
+
+    success: bool = Field(False, description="Whether the diff was produced")
+    sha: str = Field("", description="Echo of the requested commit id")
+    diff: str = Field("", description="Stat + patch text (`git show`)")
+    truncated: bool = Field(False, description="The diff hit MAX_DIFF_CHARS")
+    message: str = Field("", description="Error summary (empty on success)")
+
+
 @router.post("/projects/{name}/git-stash", response_model=GitStashResponse)
 async def git_stash_endpoint(name: str) -> GitStashResponse:
     """Move all uncommitted changes (including untracked) to the stash.
@@ -1428,6 +1440,10 @@ async def git_push_project(
 # small enough to survive a mobile JSON payload. Raise it if the mobile
 # client ever truncates real diffs.
 MAX_DIFF_CHARS = 400_000
+
+# Commit ids accepted from the client: abbreviated or full hex only, so the
+# value can never be read by git as an option, a path or a range.
+_COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 
 
 def _safe_repo_path(root: str, filepath: str) -> Path | None:
@@ -1785,6 +1801,75 @@ async def git_diff_file(name: str, file: str) -> GitDiffResponseDTO | JSONRespon
     except Exception as exc:
         log.exception("git_diff_file: unexpected error for name=%s", name)
         return _err(500, "GIT_DIFF_FAILED", f"Unexpected error: {type(exc).__name__}")
+
+
+@router.get(
+    "/projects/{name}/commits/{sha}/diff", response_model=GitCommitDiffResponseDTO
+)
+async def git_commit_diff(
+    name: str, sha: str
+) -> GitCommitDiffResponseDTO | JSONResponse:
+    """Return the stat + patch text of one commit.
+
+    Read-only: only ``git cat-file -t`` and ``git show`` are run. *sha* must
+    be 7-40 hex characters and is checked before any git call; an id that
+    names something other than a commit (e.g. a blob) is refused. Oversized
+    diffs are cut at :data:`MAX_DIFF_CHARS` and flagged.
+
+    Same contract as ``/git/diff``: an unknown project is a 404, while a
+    rejected id or a git failure is a 200 with ``success=False``.
+    """
+
+    def _failure(message: str) -> GitCommitDiffResponseDTO:
+        return GitCommitDiffResponseDTO(
+            success=False, sha=sha, diff="", truncated=False, message=message
+        )
+
+    try:
+        project_path = _git_project_root(name)
+        if not project_path:
+            return _err(404, "PROJECT_NOT_FOUND", f"Project '{name}' not found.")
+        # fullmatch, not match: `$` alone would let a trailing newline through.
+        if not _COMMIT_SHA_RE.fullmatch(sha):
+            return _failure("Invalid commit id")
+
+        kind = _run_git(project_path, ["cat-file", "-t", sha], timeout=30)
+        if kind.returncode != 0:
+            return _failure((kind.stderr or "").strip() or "git show failed")
+        if (kind.stdout or "").strip() != "commit":
+            return _failure("Not a commit")
+
+        show = _run_git(
+            project_path,
+            [
+                "show",
+                "--stat",
+                "--patch",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--format=",
+                sha,
+            ],
+            timeout=30,
+        )
+        if show.returncode != 0:
+            return _failure((show.stderr or "").strip() or "git show failed")
+
+        diff = show.stdout or ""
+        truncated = len(diff) > MAX_DIFF_CHARS
+        if truncated:
+            diff = diff[:MAX_DIFF_CHARS]
+        return GitCommitDiffResponseDTO(
+            success=True, sha=sha, diff=diff, truncated=truncated, message=""
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        log.exception("git_commit_diff: unexpected error for name=%s", name)
+        return _err(
+            500, "GIT_COMMIT_DIFF_FAILED", f"Unexpected error: {type(exc).__name__}"
+        )
 
 
 # ---------------------------------------------------------------------------

@@ -93,6 +93,7 @@ const G = globalThis.__SDK__
 export const cn = (...parts) => parts.filter(Boolean).join(' ')
 export const ROUTES_AREA = 'routes'
 export const SIDEBAR_NAV_AREA = 'sidebar.nav'
+export const PANES_AREA = 'panes'
 
 export const Button = props => {
   const { variant, size, ...rest } = props
@@ -191,6 +192,10 @@ export const useQueryClient = () => G.client
 // The gateway door the plugin uses to start a session in a project's folder.
 // The harness records every call so a test can assert the cwd that was sent.
 export const host = {
+  navigate: href => {
+    const log = (G.navigations = G.navigations || [])
+    log.push(href)
+  },
   request: async (method, params) => {
     const log = (G.hostCalls = G.hostCalls || [])
     log.push({ method: method, params: params })
@@ -579,7 +584,9 @@ const openDisclosure = async label => {
   return section
 }
 
-async function mount({ keepUiState = false } = {}) {
+const paneRoute = contributions.find(c => c.area === 'panes')
+
+async function mount({ keepUiState = false, pane = false } = {}) {
   // Each scenario starts from a fresh UI state unless it tests persistence.
   if (!keepUiState) window.localStorage.clear()
   if (root) {
@@ -590,7 +597,7 @@ async function mount({ keepUiState = false } = {}) {
   container = document.createElement('div')
   document.body.appendChild(container)
   root = createRoot(container)
-  await act(async () => root.render(route.render()))
+  await act(async () => root.render((pane ? paneRoute : route).render()))
   await flush()
 }
 
@@ -620,6 +627,7 @@ async function scenario(name, fn) {
   // only ever sees the calls IT made.
   externalCalls.length = 0
   G.hostCalls = []
+  G.navigations = []
   G.hostReject = null
   G.openExternalFails = false
 
@@ -922,6 +930,88 @@ await scenario('I: the Recent commits section reads /commits and renders the com
 
   assert.ok(text().includes('parity: cover the worktree section'), 'the commit message is not rendered')
   assert.ok(text().includes('abc1234'), 'the commit hash is not rendered')
+})
+
+// The relative ages. The dates are built from Date.now() inside the scenario,
+// and the expected text comes from Intl itself, so neither goes stale.
+const HOUR_MS = 3600000
+const DAY_MS = 24 * HOUR_MS
+const isoAgo = ms => new Date(Date.now() - ms).toISOString()
+const intlAge = (value, unit) =>
+  new Intl.RelativeTimeFormat(undefined, { numeric: 'auto', style: 'short' }).format(value, unit)
+
+// The age is the "· <age>" span of the card's meta line.
+const cardAge = name => {
+  const span = [...cardOf(name).querySelectorAll('span.pm-meta')].find(node => node.textContent.startsWith('· '))
+
+  assert.ok(span, `the ${name} card renders no age`)
+
+  return span.textContent.slice(2)
+}
+
+// The age is what follows "<author> · " at the end of the commit's row.
+const commitAge = (section, message) => {
+  const row = section.querySelector(`li[title="${message}"]`)
+
+  assert.ok(row, `no commit row for "${message}"`)
+
+  return row.lastElementChild.textContent.replace('Ada · ', '')
+}
+
+const stubCardDates = dates =>
+  stubs.set('GET /projects?page=1&page_size=21', {
+    ...PROJECTS,
+    projects: PROJECTS.projects.map(project => ({ ...project, last_commit_date: dates[project.name] }))
+  })
+
+const stubCommitDates = dates =>
+  stubs.set('GET /projects/beta/commits', {
+    commits: Object.entries(dates).map(([message, date], index) => ({
+      author: 'Ada',
+      date,
+      hash: `${index}bc1234def5678`,
+      message
+    }))
+  })
+
+await scenario('I: a project card shows the real age of its last commit', async () => {
+  stubCardDates({ alpha: isoAgo(3 * HOUR_MS), beta: isoAgo(5 * DAY_MS) })
+
+  await mount()
+
+  assert.notEqual(cardAge('alpha'), 'just now', 'a 3-hour-old commit is shown as "just now"')
+  assert.equal(cardAge('alpha'), intlAge(-3, 'hour'))
+  assert.notEqual(cardAge('beta'), 'just now', 'a 5-day-old commit is shown as "just now"')
+  assert.equal(cardAge('beta'), intlAge(-5, 'day'))
+})
+
+await scenario('I: the Recent commits rows show the real age of each commit', async () => {
+  stubCommitDates({ 'three hours old': isoAgo(3 * HOUR_MS), 'five days old': isoAgo(5 * DAY_MS) })
+
+  await mount()
+  await selectProject('beta')
+
+  const section = await openDisclosure('Recent commits')
+
+  assert.notEqual(commitAge(section, 'three hours old'), 'just now', 'a 3-hour-old commit is shown as "just now"')
+  assert.equal(commitAge(section, 'three hours old'), intlAge(-3, 'hour'))
+  assert.notEqual(commitAge(section, 'five days old'), 'just now', 'a 5-day-old commit is shown as "just now"')
+  assert.equal(commitAge(section, 'five days old'), intlAge(-5, 'day'))
+})
+
+await scenario('I: a commit from a few seconds ago shows "just now"', async () => {
+  stubCardDates({ alpha: isoAgo(5000), beta: isoAgo(5000) })
+  stubCommitDates({ 'seconds old': isoAgo(5000) })
+
+  await mount()
+
+  assert.equal(cardAge('beta'), 'just now')
+
+  await selectProject('beta')
+
+  const section = await openDisclosure('Recent commits')
+
+  assert.equal(commitAge(section, 'seconds old'), 'just now')
 })
 
 // J. Worktrees: list, select, delete with force, and the dirty checkout.
@@ -1344,6 +1434,452 @@ await scenario('L: a project with no known folder cannot start a session', async
   await click(chat)
 
   assert.deepEqual(G.hostCalls, [], 'a session was started for a project with no folder')
+})
+
+// N. The right-pane Projects panel: compact, polling, and read-only.
+// The text of every rendered diff line with that class.
+const linesOf = cls => [...container.querySelectorAll(`pre .${cls}`)].map(node => node.textContent.replace(/\n$/, ''))
+const paneButtons = () => [...container.querySelectorAll('button')].map(button => button.textContent.trim())
+
+await scenario('N: the pane lists every project with branch, badges and last commit', async () => {
+  await mount({ pane: true })
+
+  assert.equal(callsTo('GET', '/projects?page=1&page_size=27').length, 1, 'the pane did not read the project list')
+  assert.ok(text().includes('alpha') && text().includes('beta'), 'a project is missing from the pane')
+  assert.ok(text().includes('feat/parity'), 'the branch is not shown')
+  assert.ok(text().includes('↑3') && text().includes('↓1'), 'ahead/behind are not shown')
+  assert.ok(text().includes('dirty') && text().includes('clean'), 'the dirty/clean badges are not shown')
+  assert.ok(text().includes('feat: beta feature work'), 'the last commit subject is not shown')
+
+  // Polling is React Query's refetchInterval, which stops on unmount.
+  const list = queries.find(config => config.queryKey.join('/') === 'pm/projects/pane')
+
+  assert.equal(list.refetchInterval, 30_000, 'the pane does not poll the list at the default interval')
+  assert.equal(callsTo('GET', '/projects/beta/git-status').length, 0, 'a closed row read its working tree')
+})
+
+await scenario('N: opening a project shows its files and commits, a file shows its diff', async () => {
+  stubs.set('GET /projects/beta/git/diff?file=src%2Fapp.js', {
+    binary: false,
+    staged_diff: '',
+    success: true,
+    truncated: false,
+    worktree_diff: '@@ -1 +1 @@\n-old line\n+new line\n'
+  })
+  await mount({ pane: true })
+  await click([...container.querySelectorAll('.pm-pane-item')].find(item => item.textContent.includes('beta')))
+
+  assert.equal(callsTo('GET', '/projects/beta/git-status').length, 1, 'opening a row did not read its working tree')
+  assert.equal(callsTo('GET', '/projects/beta/commits').length, 1, 'opening a row did not read its commits')
+  assert.ok(text().includes('src/app.js') && text().includes('src/new.js'), 'the changed files are not listed')
+  assert.ok(text().includes('parity: cover the worktree section'), 'the recent commits are not listed')
+
+  const file = [...container.querySelectorAll('button')].find(button => button.textContent.includes('src/app.js'))
+
+  await click(file)
+
+  assert.equal(callsTo('GET', '/projects/beta/git/diff?file=src%2Fapp.js').length, 1, 'the diff was not requested')
+  assert.ok(text().includes('new line'), 'the diff is not rendered inline')
+  assert.deepEqual(linesOf('pm-diff-add'), ['+new line'], 'the added line has no pm-diff-add class')
+  assert.deepEqual(linesOf('pm-diff-del'), ['-old line'], 'the removed line has no pm-diff-del class')
+  assert.deepEqual(linesOf('pm-diff-hunk'), ['@@ -1 +1 @@'], 'the hunk line has no pm-diff-hunk class')
+  assert.equal(container.querySelector('[role="dialog"]'), null, 'the pane opened the modal overlay')
+
+  await click(file)
+
+  assert.ok(!text().includes('new line'), 'a second click did not close the diff')
+})
+
+await scenario('N: the pane is read-only', async () => {
+  await mount({ pane: true })
+  await click([...container.querySelectorAll('.pm-pane-item')].find(item => item.textContent.includes('beta')))
+
+  const labels = paneButtons().join(' | ')
+
+  for (const forbidden of ['Push', 'Pull', 'Commit', 'Stage', 'Unstage', 'Discard', 'Stash', 'Fetch', 'Checkout', 'Remove']) {
+    assert.ok(!labels.includes(forbidden), `the pane offers "${forbidden}": ${labels}`)
+  }
+
+  const writes = restLog.filter(call => call.method !== 'GET')
+
+  assert.deepEqual(writes, [], `the pane wrote something: ${JSON.stringify(writes)}`)
+})
+
+await scenario('N: Refresh busts the scan cache and Open full page navigates', async () => {
+  await mount({ pane: true })
+  await click(byLabel('Refresh projects'))
+
+  assert.equal(callsTo('POST', '/projects/refresh').length, 1, 'Refresh did not post /projects/refresh')
+  assert.ok(client.invalidations.length > 0, 'Refresh did not refetch the pane queries')
+
+  await click(byText('Open full page'))
+
+  assert.deepEqual(G.navigations, ['/projects'], 'Open full page did not navigate to /projects')
+})
+
+await scenario('N: a failed list read is shown in the pane', async () => {
+  stubs.set('GET /projects?page=1&page_size=27', () => {
+    throw new Error('503: {"detail":"scan unavailable"}')
+  })
+  await mount({ pane: true })
+
+  assert.ok(text().includes('scan unavailable'), 'the failure is not shown')
+})
+
+// jsdom has no layout, so these pin the classes, the titles and the CSS that
+// make a pane row a single fading line.
+const LONG_NAME = `project-${'n'.repeat(200)}`
+const LONG_SUBJECT = `feat: ${'a very long commit subject '.repeat(10)}end`
+const LONG_PATH = `src/${'deeply/nested/'.repeat(16)}file.js`
+
+const mountLongPane = async () => {
+  const name = encodeURIComponent(LONG_NAME)
+
+  stubs.set('GET /projects?page=1&page_size=27', {
+    ...PROJECTS,
+    projects: [{ ...PROJECTS.projects[1], last_commit_message: LONG_SUBJECT, name: LONG_NAME }],
+    total: 1
+  })
+  stubs.set(`GET /projects/${name}/git-status`, {
+    ...STATUS,
+    modified_files: [{ index_status: ' ', path: LONG_PATH, worktree_status: 'M' }]
+  })
+  stubs.set(`GET /projects/${name}/commits`, {
+    commits: [{ author: 'Ada', date: isoAgo(3 * HOUR_MS), hash: 'abc1234def5678', message: LONG_SUBJECT }]
+  })
+  await mount({ pane: true })
+  await click(container.querySelector('.pm-pane-item'))
+}
+
+// The innermost elements whose whole text is `value`.
+const leavesWith = value =>
+  [...container.querySelectorAll('*')].filter(node => node.children.length === 0 && node.textContent === value)
+
+await scenario('N: long names, subjects and paths fade on one line and keep the full text in a title', async () => {
+  assert.ok(LONG_SUBJECT.length > 200, 'the fixture subject is not long enough')
+  await mountLongPane()
+
+  const commitTitle = `${LONG_SUBJECT} — Ada, ${intlAge(-3, 'hour')}`
+
+  for (const [value, titles] of [
+    [LONG_NAME, [LONG_NAME]],
+    // The project's last commit, then the same commit in the open row's list.
+    [LONG_SUBJECT, [LONG_SUBJECT, commitTitle]],
+    [LONG_PATH, [LONG_PATH]]
+  ]) {
+    const nodes = leavesWith(value)
+
+    assert.deepEqual(nodes.map(node => node.getAttribute('title')), titles, 'a long text has no full-text title')
+    for (const node of nodes) {
+      assert.ok(node.classList.contains('pm-fade'), `a long text does not fade: class="${node.className}"`)
+      assert.ok(!node.classList.contains('truncate'), 'a fading text also has an ellipsis')
+    }
+  }
+
+  const wrapping = [...container.querySelectorAll('*')].filter(node =>
+    /(^|\s)(whitespace-(pre-wrap|pre-line|normal|break-spaces)|break-(words|all)|flex-wrap)(\s|$)/.test(node.getAttribute('class') ?? '')
+  )
+
+  assert.deepEqual(wrapping.map(node => node.className), [], 'a pane row can wrap')
+})
+
+await scenario('N: the pane root never scrolls sideways and the fade CSS is injected', async () => {
+  // Drop the copy an earlier scenario injected, so this mount must inject it.
+  document.getElementById('pm-desktop-style')?.remove()
+  await mount({ pane: true })
+
+  assert.ok(container.firstElementChild.classList.contains('pm-pane'), 'the pane root has no pm-pane class')
+
+  const css = document.getElementById('pm-desktop-style')?.textContent ?? ''
+  const rule = selector => css.split('\n').find(line => line.startsWith(`${selector}{`)) ?? ''
+
+  assert.match(rule('.pm-fade'), /white-space:nowrap/, '.pm-fade can wrap')
+  assert.match(rule('.pm-fade'), /overflow:hidden/, '.pm-fade does not clip')
+  assert.match(rule('.pm-fade'), /[;{]mask-image:linear-gradient\(/, '.pm-fade has no mask gradient')
+  assert.match(rule('.pm-fade'), /-webkit-mask-image:linear-gradient\(/, '.pm-fade has no prefixed mask gradient')
+  assert.match(rule('.pm-pane'), /overflow-x:hidden/, '.pm-pane can scroll sideways')
+})
+
+await scenario('N: a pane commit row is hash, age, subject; the full page keeps author and age last', async () => {
+  const age = intlAge(-3, 'hour')
+
+  await mountLongPane()
+
+  const paneRow = leavesWith('abc1234')[0]?.closest('li button')
+
+  assert.ok(paneRow, 'the pane renders no commit row')
+  assert.deepEqual([...paneRow.children].map(node => node.textContent), ['abc1234', age, LONG_SUBJECT])
+  assert.ok(paneRow.children[0].classList.contains('shrink-0'), 'the hash can shrink')
+  assert.ok(paneRow.children[1].classList.contains('shrink-0'), 'the age can shrink')
+
+  stubCommitDates({ [LONG_SUBJECT]: isoAgo(3 * HOUR_MS) })
+  await mount()
+  await selectProject('beta')
+
+  const section = await openDisclosure('Recent commits')
+  const pageRow = section.querySelector('li')
+
+  assert.deepEqual([...pageRow.children].map(node => node.textContent), ['0bc1234', LONG_SUBJECT, `Ada · ${age}`])
+  assert.equal(pageRow.getAttribute('title'), LONG_SUBJECT, 'the full page row changed its title')
+  assert.equal(container.querySelector('.pm-fade'), null, 'the fade leaked onto the full page')
+})
+
+// Commit diffs in the pane. The ids are full 40-character ones, as sent by git.
+const SHA_A = 'a1b2c3d4e5f60718293a4b5c6d7e8f9001122334'
+const SHA_B = 'b1b2c3d4e5f60718293a4b5c6d7e8f9001122334'
+const commitDiffPath = sha => `/projects/beta/commits/${sha}/diff`
+const commitButton = sha =>
+  [...container.querySelectorAll('li button')].find(button => button.querySelector('code')?.textContent === sha.slice(0, 7))
+const commitPayload = (diff, extra = {}) => ({ diff, message: '', sha: SHA_A, success: true, truncated: false, ...extra })
+const diffLineCount = () => container.querySelector('pre .pm-diff-lines').children.length
+
+const COMMIT_DIFF = [
+  ' src/app.js       | 2 +-',
+  ' new name.js      | 0',
+  ' 2 files changed, 1 insertion(+), 1 deletion(-)',
+  '',
+  'diff --git a/src/app.js b/src/app.js',
+  'index 1111111..2222222 100644',
+  '--- a/src/app.js',
+  '+++ b/src/app.js',
+  '@@ -1,2 +1,2 @@',
+  ' kept line',
+  '-old line',
+  '+new line',
+  'diff --git a/old name.js b/new name.js',
+  'similarity index 100%',
+  'rename from old name.js',
+  'rename to new name.js',
+  'diff --git a/logo one.png b/logo one.png',
+  'new file mode 100644',
+  'index 0000000..3333333',
+  'Binary files /dev/null and b/logo one.png differ',
+  ''
+].join('\n')
+
+// Mount the pane with beta open and `answers` ({sha: payload or function}).
+const mountCommits = async answers => {
+  stubs.set('GET /projects/beta/commits', {
+    commits: [SHA_A, SHA_B].map((hash, i) => ({ author: 'Ada', date: isoAgo(3 * HOUR_MS), hash, message: `subject ${i}` }))
+  })
+  for (const [sha, answer] of Object.entries(answers)) stubs.set(`GET ${commitDiffPath(sha)}`, answer)
+  await mount({ pane: true })
+  await click([...container.querySelectorAll('.pm-pane-item')].find(item => item.textContent.includes('beta')))
+}
+
+const assertNoWrites = () =>
+  assert.deepEqual(restLog.filter(call => call.method !== 'GET'), [], 'the pane made a write request')
+
+await scenario('N: clicking a commit shows its coloured diff, one commit at a time', async () => {
+  await mountCommits({
+    [SHA_A]: commitPayload(COMMIT_DIFF),
+    [SHA_B]: commitPayload('diff --git a/b.txt b/b.txt\n--- a/b.txt\n+++ b/b.txt\n@@ -0,0 +1 @@\n+second commit\n')
+  })
+
+  assert.equal(commitButton(SHA_A).getAttribute('aria-expanded'), 'false')
+  assert.equal(restLog.filter(call => call.path.endsWith('/diff')).length, 0, 'a closed commit was requested')
+
+  await click(commitButton(SHA_A))
+
+  assert.deepEqual(
+    restLog.filter(call => call.path.endsWith('/diff')).map(call => `${call.method} ${call.path}`),
+    [`GET /projects/beta/commits/${SHA_A}/diff`],
+    'the commit diff was not requested exactly once by its full hash'
+  )
+  assert.equal(commitButton(SHA_A).getAttribute('aria-expanded'), 'true')
+  assert.deepEqual(linesOf('pm-diff-file'), ['src/app.js', 'new name.js', 'logo one.png'])
+  assert.deepEqual(linesOf('pm-diff-add'), ['+new line'])
+  assert.deepEqual(linesOf('pm-diff-del'), ['-old line'])
+  assert.deepEqual(linesOf('pm-diff-hunk'), ['@@ -1,2 +1,2 @@'])
+  assert.deepEqual(linesOf('pm-diff-meta'), [
+    ...COMMIT_DIFF.split('\n').slice(0, 4),
+    'similarity index 100%',
+    'rename from old name.js',
+    'rename to new name.js',
+    'new file mode 100644',
+    'Binary files /dev/null and b/logo one.png differ'
+  ])
+
+  const shown = container.querySelector('pre').textContent
+
+  assert.ok(shown.includes('2 files changed, 1 insertion(+), 1 deletion(-)'), 'the stat summary is not shown')
+  assert.ok(shown.includes(' kept line'), 'the context line is not shown')
+  assert.doesNotMatch(shown, /^(\+\+\+ |--- |index |diff --git )/m, 'the git preamble is shown')
+
+  await click(commitButton(SHA_B))
+
+  assert.equal(commitButton(SHA_A).getAttribute('aria-expanded'), 'false', 'the first commit stayed open')
+  assert.equal(commitButton(SHA_B).getAttribute('aria-expanded'), 'true')
+  assert.equal(container.querySelectorAll('pre').length, 1, 'two commit diffs are open')
+  assert.deepEqual(linesOf('pm-diff-add'), ['+second commit'])
+
+  await click(commitButton(SHA_B))
+
+  assert.equal(commitButton(SHA_B).getAttribute('aria-expanded'), 'false')
+  assert.equal(container.querySelector('pre'), null, 'a second click did not close the diff')
+  assertNoWrites()
+})
+
+await scenario('N: changed lines that look like the ---/+++ preamble keep their colour', async () => {
+  await mountCommits({
+    [SHA_A]: commitPayload(
+      [
+        'diff --git a/q.sql b/q.sql',
+        'index 1111111..2222222 100644',
+        '--- a/q.sql',
+        '+++ b/q.sql',
+        '@@ -1 +1 @@',
+        '--- old comment',
+        '+++ counter',
+        'diff --git a/r.sql b/r.sql',
+        '--- a/r.sql',
+        '+++ b/r.sql',
+        '@@ -1 +0,0 @@',
+        '-gone',
+        ''
+      ].join('\n')
+    )
+  })
+  await click(commitButton(SHA_A))
+
+  assert.deepEqual(linesOf('pm-diff-del'), ['--- old comment', '-gone'])
+  assert.deepEqual(linesOf('pm-diff-add'), ['+++ counter'])
+  assertNoWrites()
+})
+
+await scenario('N: a merge commit colours both marker columns', async () => {
+  await mountCommits({
+    [SHA_A]: commitPayload(
+      'diff --cc src/app.js\nindex 1,2..3\n--- a/src/app.js\n+++ b/src/app.js\n@@@ -1,1 -1,1 +1,2 @@@\n  both\n -theirs\n++merged\n'
+    )
+  })
+  await click(commitButton(SHA_A))
+
+  assert.deepEqual(linesOf('pm-diff-file'), ['src/app.js'])
+  assert.deepEqual(linesOf('pm-diff-del'), [' -theirs'])
+  assert.deepEqual(linesOf('pm-diff-add'), ['++merged'])
+  assertNoWrites()
+})
+
+await scenario('N: a long commit diff shows 200 lines, then 400 more per click', async () => {
+  // 650 shown lines: the file header, the hunk line and 648 added ones.
+  const added = Array.from({ length: 648 }, (_, i) => `+line ${i} ${'x'.repeat(300)}`)
+
+  await mountCommits({
+    [SHA_A]: commitPayload(['diff --git a/big.txt b/big.txt', '@@ -0,0 +1,648 @@', ...added, ''].join('\n'))
+  })
+  await click(commitButton(SHA_A))
+
+  assert.equal(diffLineCount(), 200)
+  assert.ok(text().includes('Showing 200 of 650 lines'), 'the line count is not shown')
+
+  const pre = container.querySelector('pre')
+
+  assert.ok(pre.classList.contains('overflow-auto'), 'the diff box does not scroll')
+  assert.doesNotMatch(pre.className, /whitespace-/, 'the diff box wraps')
+  assert.ok(pre.closest('.pm-pane'), 'the diff box is outside .pm-pane, whose CSS keeps it from widening')
+
+  await click(byText('Show more (450 more lines)'))
+
+  assert.equal(diffLineCount(), 600)
+  assert.ok(text().includes('Showing 600 of 650 lines'), 'the line count was not updated')
+
+  await click(byText('Show more (50 more lines)'))
+
+  assert.equal(diffLineCount(), 650)
+  assert.ok(!text().includes('Show more'), 'Show more is still offered with every line shown')
+  assert.equal(callsTo('GET', commitDiffPath(SHA_A)).length, 1, 'Show more requested the diff again')
+  assertNoWrites()
+})
+
+await scenario('N: a truncated, refused or failed commit diff says so', async () => {
+  await mountCommits({
+    [SHA_A]: commitPayload(COMMIT_DIFF, { truncated: true }),
+    [SHA_B]: commitPayload('', { message: 'Not a commit', success: false })
+  })
+  const alert = () => container.querySelector('[role="alert"]')?.textContent
+
+  await click(commitButton(SHA_A))
+  assert.equal(alert(), 'Diff truncated — this commit is larger than the server’s diff limit.')
+  assert.deepEqual(linesOf('pm-diff-add'), ['+new line'], 'the received part of the diff was dropped')
+
+  await click(commitButton(SHA_B))
+  assert.equal(alert(), 'Not a commit')
+  assert.equal(container.querySelector('pre'), null, 'a refused diff renders a diff box')
+
+  await click(commitButton(SHA_B))
+  stubs.set(`GET ${commitDiffPath(SHA_B)}`, () => {
+    throw new Error('503: {"detail":"git unavailable"}')
+  })
+  await click(commitButton(SHA_B))
+  assert.match(alert() ?? '', /git unavailable/)
+  assertNoWrites()
+})
+
+await scenario('N: a late commit diff for a closed or switched row is dropped', async () => {
+  const pending = []
+  const later = () => new Promise(resolve => pending.push(resolve))
+  const answer = async (i, line) => {
+    pending[i](commitPayload(`diff --git a/x b/x\n@@ -0,0 +1 @@\n+${line}\n`))
+    await flush()
+  }
+
+  await mountCommits({ [SHA_A]: later, [SHA_B]: later })
+
+  await click(commitButton(SHA_A))
+  assert.ok(text().includes('Loading commit…'), 'the loading state is not shown')
+  await click(commitButton(SHA_A))
+  await answer(0, 'late for a closed row')
+  assert.equal(container.querySelector('pre'), null, 'a late response reopened a closed row')
+
+  await click(commitButton(SHA_A))
+  await click(commitButton(SHA_B))
+  await answer(1, 'late for the other row')
+  assert.ok(text().includes('Loading commit…'), 'a late response replaced the loading state of another row')
+  await answer(2, 'on time')
+  assert.deepEqual(linesOf('pm-diff-add'), ['+on time'])
+  assertNoWrites()
+})
+
+await scenario('N: the full-page diff overlay uses the same diff classes', async () => {
+  stubs.set('GET /projects/beta/git/diff?file=src%2Fapp.js', {
+    binary: false,
+    staged_diff: '',
+    success: true,
+    truncated: false,
+    worktree_diff: 'diff --git a/src/app.js b/src/app.js\n--- a/src/app.js\n+++ b/src/app.js\n@@ -1 +1 @@\n-old line\n+new line\n'
+  })
+  await mount()
+  await selectProject('beta')
+  await click(byLabel('Show diff for src/app.js'))
+
+  const box = container.querySelector('[role="dialog"] pre')
+
+  assert.ok(box, 'the overlay shows no diff')
+  assert.ok(box.classList.contains('whitespace-pre-wrap'), 'the overlay no longer wraps')
+  assert.equal(box.closest('.pm-pane'), null, 'the pane CSS applies to the overlay')
+  assert.deepEqual(linesOf('pm-diff-add'), ['+new line'])
+  assert.deepEqual(linesOf('pm-diff-del'), ['-old line'])
+  assert.deepEqual(linesOf('pm-diff-hunk'), ['@@ -1 +1 @@'])
+})
+
+await scenario('N: the diff CSS is injected and uses theme variables', async () => {
+  document.getElementById('pm-desktop-style')?.remove()
+  await mount({ pane: true })
+
+  const css = document.getElementById('pm-desktop-style')?.textContent ?? ''
+  const rule = selector => css.split('\n').find(line => line.startsWith(`${selector}{`)) ?? ''
+
+  for (const selector of ['.pm-diff-add', '.pm-diff-del', '.pm-diff-hunk']) {
+    assert.match(rule(selector), /[;{]color:var\(--ui-/, `${selector} has no theme colour`)
+    assert.match(rule(selector), /display:block/, `${selector} does not span the line`)
+  }
+  for (const selector of ['.pm-diff-add', '.pm-diff-del']) {
+    assert.match(rule(selector), /background:color-mix\(in srgb,var\(--ui-/, `${selector} has no tint`)
+  }
+  assert.match(rule('.pm-pane pre'), /white-space:pre[;}]/, 'a diff wraps in the pane')
+  assert.match(rule('.pm-pane pre'), /max-width:100%/, 'a diff can widen the pane')
+  assert.match(rule('.pm-pane pre'), /overflow:auto/, 'a diff does not scroll in its own box')
 })
 
 // ── report ──────────────────────────────────────────────────────────────────

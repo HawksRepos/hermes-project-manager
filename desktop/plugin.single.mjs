@@ -126,6 +126,7 @@ const G = globalThis.__SDK__
 export const cn = (...parts) => parts.filter(Boolean).join(' ')
 export const ROUTES_AREA = ${JSON.stringify(area('ROUTES_AREA'))}
 export const SIDEBAR_NAV_AREA = ${JSON.stringify(area('SIDEBAR_NAV_AREA'))}
+export const PANES_AREA = 'panes'
 
 export const Badge = props => {
   const { variant, size, ...rest } = props
@@ -390,6 +391,15 @@ check('register() contributes the sidebar nav row', () => {
   assert.ok(nav, 'no SIDEBAR_NAV_AREA contribution')
   assert.equal(nav.data.path, '/projects')
   assert.equal(nav.data.label, 'Projects')
+})
+
+check('register() contributes a right-hand Projects pane', () => {
+  const pane = contributions.find(c => c.area === 'panes')
+
+  assert.ok(pane, 'no PANES_AREA contribution')
+  assert.equal(pane.title, 'Projects')
+  assert.equal(pane.data.placement, 'right')
+  assert.equal(typeof pane.render, 'function')
 })
 
 check('register() installs a disposer', () => {
