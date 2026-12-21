@@ -97,6 +97,7 @@ const G = globalThis.__SDK__
 export const cn = (...parts) => parts.filter(Boolean).join(' ')
 export const ROUTES_AREA = 'routes'
 export const SIDEBAR_NAV_AREA = 'sidebar.nav'
+export const PANES_AREA = 'panes'
 
 export const Button = props => {
   const { variant, size, ...rest } = props

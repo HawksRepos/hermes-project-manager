@@ -21,6 +21,12 @@ a searchable, paginated card list with per-project git controls.
 The Desktop interface is a native full-page view registered at `/projects`, with
 a `Projects` sidebar item — it speaks the same REST router.
 
+A compact, read-only **Projects** panel also opens in the right pane. It polls
+the last recorded scan for branch, ahead/behind and dirty state (its refresh
+button re-scans), and expands a project to show live changed files, inline diffs
+and recent commits. Set the polling interval in **Settings → Plugins**; for any
+git action, use the panel's link to the full page.
+
 ## Requirements
 
 - Hermes Agent with Hermes Dashboard or Hermes Desktop.
@@ -322,6 +328,7 @@ dashboard/
   test_*.py               endpoint tests
 desktop/
   plugin.js               the Desktop page — ONE self-contained file
+                          (also holds the read-only right-pane panel)
   plugin.single.mjs       loader-contract + render harness
   test_working_tree.mjs   behavioural harness (confirm gate, success:false, diff states)
   test_parity.mjs         surface-parity harness (every card action, the worktree
@@ -337,9 +344,9 @@ docs/assets/              screenshots
 python3 -m pytest dashboard/test_git_*_endpoint.py dashboard/test_pull_stale_lock.py -q
 
 # desktop: renders the shipped plugin.js and drives its real handlers
-cd desktop && node plugin.single.mjs          # 14 checks
+cd desktop && node plugin.single.mjs          # 15 checks
 cd desktop && node test_working_tree.mjs      # 12 scenarios
-cd desktop && node test_parity.mjs            # 33 scenarios
+cd desktop && node test_parity.mjs            # 40 scenarios
 cd desktop && python3 test_api_paths.py
 
 # syntax gates for the two hand-written bundles

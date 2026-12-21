@@ -93,6 +93,7 @@ const G = globalThis.__SDK__
 export const cn = (...parts) => parts.filter(Boolean).join(' ')
 export const ROUTES_AREA = 'routes'
 export const SIDEBAR_NAV_AREA = 'sidebar.nav'
+export const PANES_AREA = 'panes'
 
 export const Button = props => {
   const { variant, size, ...rest } = props
@@ -191,6 +192,10 @@ export const useQueryClient = () => G.client
 // The gateway door the plugin uses to start a session in a project's folder.
 // The harness records every call so a test can assert the cwd that was sent.
 export const host = {
+  navigate: href => {
+    const log = (G.navigations = G.navigations || [])
+    log.push(href)
+  },
   request: async (method, params) => {
     const log = (G.hostCalls = G.hostCalls || [])
     log.push({ method: method, params: params })
@@ -579,7 +584,9 @@ const openDisclosure = async label => {
   return section
 }
 
-async function mount({ keepUiState = false } = {}) {
+const paneRoute = contributions.find(c => c.area === 'panes')
+
+async function mount({ keepUiState = false, pane = false } = {}) {
   // Each scenario starts from a fresh UI state unless it tests persistence.
   if (!keepUiState) window.localStorage.clear()
   if (root) {
@@ -590,7 +597,7 @@ async function mount({ keepUiState = false } = {}) {
   container = document.createElement('div')
   document.body.appendChild(container)
   root = createRoot(container)
-  await act(async () => root.render(route.render()))
+  await act(async () => root.render((pane ? paneRoute : route).render()))
   await flush()
 }
 
@@ -620,6 +627,7 @@ async function scenario(name, fn) {
   // only ever sees the calls IT made.
   externalCalls.length = 0
   G.hostCalls = []
+  G.navigations = []
   G.hostReject = null
   G.openExternalFails = false
 
@@ -1344,6 +1352,91 @@ await scenario('L: a project with no known folder cannot start a session', async
   await click(chat)
 
   assert.deepEqual(G.hostCalls, [], 'a session was started for a project with no folder')
+})
+
+// N. The right-pane Projects panel: compact, polling, and read-only.
+const paneButtons = () => [...container.querySelectorAll('button')].map(button => button.textContent.trim())
+
+await scenario('N: the pane lists every project with branch, badges and last commit', async () => {
+  await mount({ pane: true })
+
+  assert.equal(callsTo('GET', '/projects?page=1&page_size=27').length, 1, 'the pane did not read the project list')
+  assert.ok(text().includes('alpha') && text().includes('beta'), 'a project is missing from the pane')
+  assert.ok(text().includes('feat/parity'), 'the branch is not shown')
+  assert.ok(text().includes('↑3') && text().includes('↓1'), 'ahead/behind are not shown')
+  assert.ok(text().includes('dirty') && text().includes('clean'), 'the dirty/clean badges are not shown')
+  assert.ok(text().includes('feat: beta feature work'), 'the last commit subject is not shown')
+
+  // Polling is React Query's refetchInterval, which stops on unmount.
+  const list = queries.find(config => config.queryKey.join('/') === 'pm/projects/pane')
+
+  assert.equal(list.refetchInterval, 30_000, 'the pane does not poll the list at the default interval')
+  assert.equal(callsTo('GET', '/projects/beta/git-status').length, 0, 'a closed row read its working tree')
+})
+
+await scenario('N: opening a project shows its files and commits, a file shows its diff', async () => {
+  stubs.set('GET /projects/beta/git/diff?file=src%2Fapp.js', {
+    binary: false,
+    staged_diff: '',
+    success: true,
+    truncated: false,
+    worktree_diff: '@@ -1 +1 @@\n-old line\n+new line\n'
+  })
+  await mount({ pane: true })
+  await click([...container.querySelectorAll('.pm-pane-item')].find(item => item.textContent.includes('beta')))
+
+  assert.equal(callsTo('GET', '/projects/beta/git-status').length, 1, 'opening a row did not read its working tree')
+  assert.equal(callsTo('GET', '/projects/beta/commits').length, 1, 'opening a row did not read its commits')
+  assert.ok(text().includes('src/app.js') && text().includes('src/new.js'), 'the changed files are not listed')
+  assert.ok(text().includes('parity: cover the worktree section'), 'the recent commits are not listed')
+
+  const file = [...container.querySelectorAll('button')].find(button => button.textContent.includes('src/app.js'))
+
+  await click(file)
+
+  assert.equal(callsTo('GET', '/projects/beta/git/diff?file=src%2Fapp.js').length, 1, 'the diff was not requested')
+  assert.ok(text().includes('new line'), 'the diff is not rendered inline')
+  assert.equal(container.querySelector('[role="dialog"]'), null, 'the pane opened the modal overlay')
+
+  await click(file)
+
+  assert.ok(!text().includes('new line'), 'a second click did not close the diff')
+})
+
+await scenario('N: the pane is read-only', async () => {
+  await mount({ pane: true })
+  await click([...container.querySelectorAll('.pm-pane-item')].find(item => item.textContent.includes('beta')))
+
+  const labels = paneButtons().join(' | ')
+
+  for (const forbidden of ['Push', 'Pull', 'Commit', 'Stage', 'Unstage', 'Discard', 'Stash', 'Fetch', 'Checkout', 'Remove']) {
+    assert.ok(!labels.includes(forbidden), `the pane offers "${forbidden}": ${labels}`)
+  }
+
+  const writes = restLog.filter(call => call.method !== 'GET')
+
+  assert.deepEqual(writes, [], `the pane wrote something: ${JSON.stringify(writes)}`)
+})
+
+await scenario('N: Refresh busts the scan cache and Open full page navigates', async () => {
+  await mount({ pane: true })
+  await click(byLabel('Refresh projects'))
+
+  assert.equal(callsTo('POST', '/projects/refresh').length, 1, 'Refresh did not post /projects/refresh')
+  assert.ok(client.invalidations.length > 0, 'Refresh did not refetch the pane queries')
+
+  await click(byText('Open full page'))
+
+  assert.deepEqual(G.navigations, ['/projects'], 'Open full page did not navigate to /projects')
+})
+
+await scenario('N: a failed list read is shown in the pane', async () => {
+  stubs.set('GET /projects?page=1&page_size=27', () => {
+    throw new Error('503: {"detail":"scan unavailable"}')
+  })
+  await mount({ pane: true })
+
+  assert.ok(text().includes('scan unavailable'), 'the failure is not shown')
 })
 
 // ── report ──────────────────────────────────────────────────────────────────

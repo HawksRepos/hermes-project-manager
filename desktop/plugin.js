@@ -8,6 +8,7 @@
 // EDIT: api.js (REST layer), page.js (list page) and working-tree.js (per-file
 // git panel) stay on disk as the readable originals — THIS file is what runs.
 // Change the split file AND the matching section below.
+// The right-pane section [3b] has no split original; it lives only here.
 //
 // One deliberate deviation from the split sources: the list's query key is
 // rooted at PM_QUERY_ROOT (see projectsKey), so a panel mutation invalidates
@@ -20,6 +21,7 @@ import {
   Button,
   ConfirmDialog,
   Codicon,
+  PANES_AREA,
   ROUTES_AREA,
   SIDEBAR_NAV_AREA,
   cn,
@@ -81,6 +83,11 @@ const PM_CSS = `
 .pm-btn[data-primary="true"]{border-color:var(--ui-stroke-focus)}
 .pm-toolbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
 .pm-toolbar>.pm-search{flex:1 1 220px;min-width:0}
+.pm-pane-item{display:flex;flex-direction:column;gap:2px;width:100%;padding:6px 8px;border-radius:6px;text-align:left;cursor:pointer}
+.pm-pane-item:hover{background:color-mix(in srgb,currentColor 6%,transparent)}
+.pm-pane-item .pm-row{flex-wrap:nowrap}
+.pm-pane-item .pm-name{flex:1 1 auto;min-width:0;font-size:13px}
+.pm-pane-item .pm-chip{flex:0 1 auto;min-width:0;max-width:120px}
 `
 
 function ensurePmStyle() {
@@ -424,46 +431,51 @@ function DiffSection({ title, text }) {
   )
 }
 
-/** The diff is a PEEK, not a navigation — it floats over the list so the file
- *  rows stay mounted and the user can walk straight to the next file. */
-function DiffOverlay({ diff, onClose }) {
+/** The diff itself, without a frame: the overlay and the pane both show it. */
+function DiffBody({ diff }) {
   const payload = diff.data
-  let body
 
   if (diff.loading) {
-    body = createElement('p', { className: 'text-sm text-muted-foreground' }, 'Loading diff…')
-  } else if (diff.error) {
-    body = createElement('p', { className: 'text-sm text-destructive', role: 'alert' }, diff.error)
-  } else if (!payload?.success) {
-    body = createElement(
+    return createElement('p', { className: 'text-sm text-muted-foreground' }, 'Loading diff…')
+  }
+  if (diff.error) {
+    return createElement('p', { className: 'text-sm text-destructive', role: 'alert' }, diff.error)
+  }
+  if (!payload?.success) {
+    return createElement(
       'p',
       { className: 'text-sm text-destructive', role: 'alert' },
       payload?.message || 'Failed to load diff.'
     )
-  } else if (payload.binary) {
+  }
+  if (payload.binary) {
     // binary:true means BOTH diff strings are empty BY DESIGN — an empty <pre>
     // would read as "no changes", which is a lie about a changed binary file.
-    body = createElement(
+    return createElement(
       'p',
       { className: 'text-sm text-muted-foreground' },
       'Binary file — git produced no textual diff.'
     )
-  } else {
-    body = createElement(
-      'div',
-      { className: 'space-y-3' },
-      payload.truncated
-        ? createElement(
-            'p',
-            { className: 'text-xs text-destructive', role: 'alert' },
-            'Diff truncated — this file is larger than the server’s diff limit.'
-          )
-        : null,
-      DiffSection({ title: 'Staged', text: payload.staged_diff }),
-      DiffSection({ title: 'Working tree', text: payload.worktree_diff })
-    )
   }
 
+  return createElement(
+    'div',
+    { className: 'space-y-3' },
+    payload.truncated
+      ? createElement(
+          'p',
+          { className: 'text-xs text-destructive', role: 'alert' },
+          'Diff truncated — this file is larger than the server’s diff limit.'
+        )
+      : null,
+    DiffSection({ title: 'Staged', text: payload.staged_diff }),
+    DiffSection({ title: 'Working tree', text: payload.worktree_diff })
+  )
+}
+
+/** The diff is a PEEK, not a navigation — it floats over the list so the file
+ *  rows stay mounted and the user can walk straight to the next file. */
+function DiffOverlay({ diff, onClose }) {
   return createElement(
     'div',
     { className: 'fixed inset-0 z-[60] flex items-center justify-center bg-black/50 p-4', onClick: onClose },
@@ -491,7 +503,7 @@ function DiffOverlay({ diff, onClose }) {
           '✕'
         )
       ),
-      body
+      createElement(DiffBody, { diff })
     )
   )
 }
@@ -563,6 +575,19 @@ function ProjectBranches({ projectName }) {
   )
 }
 
+/** One commit line, shared by the full page and the pane. */
+const commitRow = commit => {
+  const age = relativeAge(commit.date)
+
+  return createElement(
+    'li',
+    { key: commit.hash, className: 'flex items-baseline gap-1.5', title: commit.message },
+    createElement('code', { className: 'shrink-0 text-[10px] text-muted-foreground' }, String(commit.hash).slice(0, 7)),
+    createElement('span', { className: 'min-w-0 flex-1 truncate' }, commit.message),
+    createElement('span', { className: 'shrink-0 text-[10px] text-muted-foreground/70' }, `${commit.author}${age ? ` · ${age}` : ''}`)
+  )
+}
+
 /** Read-only /commits — CommitListResponse is {commits: CommitItem[]}. */
 function ProjectCommits({ projectName }) {
   const { data, error, isPending } = useQuery({
@@ -586,17 +611,7 @@ function ProjectCommits({ projectName }) {
           : createElement(
               'ul',
               { className: 'max-h-48 space-y-0.5 overflow-y-auto text-xs' },
-              commits.map(commit => {
-                const age = relativeAge(commit.date)
-
-                return createElement(
-                  'li',
-                  { key: commit.hash, className: 'flex items-baseline gap-1.5', title: commit.message },
-                  createElement('code', { className: 'shrink-0 text-[10px] text-muted-foreground' }, String(commit.hash).slice(0, 7)),
-                  createElement('span', { className: 'min-w-0 flex-1 truncate' }, commit.message),
-                  createElement('span', { className: 'shrink-0 text-[10px] text-muted-foreground/70' }, `${commit.author}${age ? ` · ${age}` : ''}`)
-                )
-              })
+              commits.map(commitRow)
             )
   )
 }
@@ -1718,6 +1733,10 @@ function WatchFolders({ client }) {
   )
 }
 
+// One status colour for the row: behind > dirty > ahead > clean.
+const projectState = project =>
+  project.behind > 0 ? 'behind' : project.is_dirty ? 'dirty' : project.ahead > 0 ? 'ahead' : 'clean'
+
 /**
  * One project row.
  *
@@ -1771,8 +1790,7 @@ function ProjectCard({
       label
     )
 
-  // One status colour for the row: behind > dirty > ahead > clean.
-  const state = project.behind > 0 ? 'behind' : project.is_dirty ? 'dirty' : project.ahead > 0 ? 'ahead' : 'clean'
+  const state = projectState(project)
 
   const head = createElement(
     'div',
@@ -2414,6 +2432,232 @@ function ProjectsPage() {
   )
 }
 
+// ── [3b] PROJECTS PANE ─────────────────────────────────────────────────────
+// Compact right-pane view of the same data. READ-ONLY on purpose: the only
+// POST it makes is the cache bust behind Refresh. Every git action stays on
+// the full page, which owns the confirms.
+const PANE_REFRESH = [[15, '15 s'], [30, '30 s'], [60, '1 min'], [300, '5 min']]
+
+/** The stored interval, or 30 for anything that is not one of the options. */
+const paneRefreshSeconds = storage => {
+  const stored = storage?.get?.('paneRefreshSeconds', 30)
+  return PANE_REFRESH.some(([seconds]) => seconds === stored) ? stored : 30
+}
+
+function PaneSettings({ storage }) {
+  const [seconds, setSeconds] = useState(() => paneRefreshSeconds(storage))
+
+  return createElement(
+    'label',
+    { className: 'flex items-center justify-between gap-2 text-sm' },
+    'Pane refresh interval',
+    createElement(
+      'select',
+      {
+        className: 'rounded border border-[var(--ui-stroke-secondary)] bg-background px-2 py-1 text-sm outline-none focus:border-[var(--ui-stroke-focus)]',
+        title: 'Applies the next time the pane opens',
+        value: seconds,
+        onChange: event => {
+          const next = Number(event.target.value)
+          setSeconds(next)
+          storage?.set?.('paneRefreshSeconds', next)
+        }
+      },
+      PANE_REFRESH.map(([value, label]) => createElement('option', { key: value, value }, label))
+    )
+  )
+}
+
+/** The open row's files and commits. Mounted only while its row is open, so
+ *  a closed row polls nothing. */
+function PaneDetail({ projectName, refetchInterval }) {
+  const status = useQuery({
+    queryKey: gitStatusKey(projectName),
+    queryFn: () => fetchGitStatus(projectName),
+    refetchInterval
+  })
+  const log = useQuery({
+    queryKey: [...PM_QUERY_ROOT, 'commits', projectName],
+    queryFn: () => fetchCommits(projectName),
+    staleTime: 30_000
+  })
+  const [diff, setDiff] = useState(null)
+
+  const toggleDiff = async path => {
+    if (diff?.path === path) {
+      setDiff(null)
+      return
+    }
+    setDiff({ path, loading: true, data: null, error: null })
+    try {
+      const data = await fetchDiff(projectName, path)
+      // Drop a late response whose row was closed or moved on meanwhile.
+      setDiff(prev => (prev?.path === path ? { path, loading: false, data, error: null } : prev))
+    } catch (err) {
+      setDiff(prev => (prev?.path === path ? { path, loading: false, data: null, error: errText(err) } : prev))
+    }
+  }
+
+  const note = text => createElement('p', { className: 'text-xs text-muted-foreground' }, text)
+  const failure = err => createElement('p', { className: 'text-xs text-destructive', role: 'alert' }, errorText(err))
+
+  const fileRow = (file, isUntracked) => {
+    const path = filePath(file)
+    const open = diff?.path === path
+
+    return createElement(
+      'li',
+      { key: path },
+      createElement(
+        'button',
+        {
+          type: 'button',
+          'aria-expanded': open,
+          className: 'flex w-full items-center gap-1.5 rounded text-left hover:bg-accent/10',
+          onClick: () => toggleDiff(path),
+          title: path
+        },
+        createElement(
+          Badge,
+          { className: 'w-6 shrink-0 justify-center text-[10px]', variant: isUntracked ? 'muted' : 'outline' },
+          isUntracked ? '?' : fileStatus(file)
+        ),
+        createElement('code', { className: 'min-w-0 flex-1 truncate' }, path)
+      ),
+      open ? createElement('div', { className: 'py-1' }, createElement(DiffBody, { diff })) : null
+    )
+  }
+
+  const files = [
+    ...(status.data?.modified_files ?? []).map(file => fileRow(file, false)),
+    ...(status.data?.untracked_files ?? []).map(file => fileRow(file, true))
+  ]
+  const commits = (log.data?.commits ?? []).slice(0, 5)
+
+  return createElement(
+    'div',
+    { className: 'space-y-2 px-2 pb-2 pt-1' },
+    createElement('div', { className: 'text-xs font-medium text-muted-foreground' }, 'Changed files'),
+    status.error
+      ? failure(status.error)
+      : status.isPending
+        ? note('Reading working tree…')
+        : files.length === 0
+          ? note('Working tree clean.')
+          : createElement('ul', { className: 'space-y-0.5 text-xs' }, files),
+    createElement('div', { className: 'text-xs font-medium text-muted-foreground' }, 'Recent commits'),
+    log.error
+      ? failure(log.error)
+      : log.isPending
+        ? note('Reading commits…')
+        : commits.length === 0
+          ? note('No commits yet.')
+          : createElement('ul', { className: 'space-y-0.5 text-xs' }, commits.map(commitRow))
+  )
+}
+
+function ProjectsPane({ storage }) {
+  useEffect(ensurePmStyle, [])
+  const client = useQueryClient()
+  const [refetchInterval] = useState(() => paneRefreshSeconds(storage) * 1000)
+  const [openName, setOpenName] = useState(null)
+  const [busy, setBusy] = useState(false)
+  const [refreshError, setRefreshError] = useState(null)
+
+  // 27 is the largest page the backend accepts.
+  const { data, isPending, error } = useQuery({
+    queryKey: [...PM_QUERY_ROOT, 'projects', 'pane'],
+    queryFn: () => fetchProjects(1, 27, ''),
+    refetchInterval
+  })
+  const projects = data?.projects ?? []
+
+  const onRefresh = async () => {
+    setBusy(true)
+    setRefreshError(null)
+    try {
+      await refreshProjects()
+      await client.invalidateQueries({ queryKey: PM_QUERY_ROOT })
+    } catch (err) {
+      setRefreshError(errText(err))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const row = project => {
+    const open = openName === project.name
+    const state = projectState(project)
+    const branch = project.current_branch || 'DETACHED'
+    const age = project.last_commit_date ? relativeAge(project.last_commit_date) : null
+    const badge = (variant, text) => createElement(Badge, { className: 'shrink-0', size: 'xs', variant }, text)
+
+    return createElement(
+      'li',
+      { key: project.name },
+      createElement(
+        'button',
+        {
+          type: 'button',
+          'aria-expanded': open,
+          className: 'pm-pane-item',
+          onClick: () => setOpenName(open ? null : project.name)
+        },
+        createElement(
+          'span',
+          { className: 'pm-row' },
+          createElement('span', { className: 'pm-dot', 'data-state': state, title: state, 'aria-hidden': 'true' }),
+          createElement('span', { className: 'pm-name', title: project.name }, project.name),
+          createElement(
+            'span',
+            { className: 'pm-chip', title: branch },
+            createElement(Codicon, { name: 'source-control', size: '0.85em' }),
+            createElement('span', null, branch)
+          ),
+          project.ahead > 0 ? badge('success', `↑${project.ahead}`) : null,
+          project.behind > 0 ? badge('destructive', `↓${project.behind}`) : null,
+          project.is_dirty ? badge('warn', 'dirty') : badge('outline', 'clean')
+        ),
+        createElement(
+          'span',
+          { className: 'pm-row' },
+          project.last_commit_message
+            ? createElement('span', { className: 'pm-meta', title: project.last_commit_message }, project.last_commit_message)
+            : null,
+          age ? createElement('span', { className: 'pm-meta', style: { flex: '0 0 auto' } }, `· ${age}`) : null
+        )
+      ),
+      open ? createElement(PaneDetail, { projectName: project.name, refetchInterval }) : null
+    )
+  }
+
+  return createElement(
+    'div',
+    { className: 'flex h-full flex-col gap-2 overflow-y-auto p-2' },
+    createElement(
+      'div',
+      { className: 'flex items-center gap-1.5' },
+      createElement('h2', { className: 'min-w-0 flex-1 truncate text-sm font-medium' }, 'Projects'),
+      createElement(
+        'button',
+        { type: 'button', className: 'pm-btn', 'aria-label': 'Refresh projects', title: 'Refresh', disabled: busy, onClick: onRefresh },
+        createElement(Codicon, { name: 'refresh', size: '0.9em' })
+      ),
+      createElement('button', { type: 'button', className: 'pm-btn', onClick: () => host.navigate('/projects') }, 'Open full page')
+    ),
+    refreshError ? createElement('p', { className: 'text-xs text-destructive', role: 'alert' }, refreshError) : null,
+    error ? createElement('p', { className: 'text-xs text-destructive', role: 'alert' }, errorText(error)) : null,
+    isPending ? createElement('p', { className: 'text-xs text-muted-foreground' }, 'Loading projects…') : null,
+    !isPending && !error && projects.length === 0
+      ? createElement('p', { className: 'text-xs text-muted-foreground' }, 'No projects yet. Add a watched folder on the full page.')
+      : null,
+    projects.length ? createElement('ul', { className: 'space-y-0.5' }, projects.map(row)) : null,
+    data?.total > projects.length
+      ? createElement('p', { className: 'text-xs text-muted-foreground' }, `Showing ${projects.length} of ${data.total}.`)
+      : null
+  )
+}
+
 // ── [4] PLUGIN SHELL (from plugin.js) ──────────────────────────────────────
 // project-manager — native Desktop surface for the existing
 // plugins/project-manager FastAPI router. No new backend: ctx.rest is
@@ -2450,8 +2694,23 @@ const plugin = {
         area: SIDEBAR_NAV_AREA,
         order: 55,
         data: { codicon: 'source-control', label: 'Projects', path: '/projects' }
+      },
+      {
+        id: 'pane',
+        area: PANES_AREA,
+        title: 'Projects',
+        data: { placement: 'right', width: '360px' },
+        render: () => createElement(ProjectsPane, { storage: ctx.storage })
       }
     ])
+
+    // Older hosts have no plugin settings pages; the pane then keeps its default.
+    ctx.registerSettingsPage?.({
+      id: 'settings',
+      title: 'Projects',
+      icon: 'source-control',
+      render: () => createElement(PaneSettings, { storage: ctx.storage })
+    })
   }
 }
 
