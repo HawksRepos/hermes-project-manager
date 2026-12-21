@@ -62,6 +62,8 @@ function usePersistentState(key, fallback) {
 // container-based breakpoints). Injected once; uses the host theme vars.
 // .pm-fade's right padding equals its mask width: text that fits ends before
 // the gradient, text that does not runs through the padding and fades.
+// .pm-diff-lines is as wide as the longest line, so in the pane's sideways
+// scrolling <pre> the tint of every line covers the full scroll width.
 const PM_STYLE_ID = 'pm-desktop-style'
 const PM_CSS = `
 .pm-card{border:1px solid var(--ui-stroke-secondary);border-radius:10px;background:color-mix(in srgb,var(--ui-bg-secondary,transparent) 60%,transparent);transition:border-color .15s,box-shadow .15s}
@@ -92,6 +94,13 @@ const PM_CSS = `
 .pm-pane-item .pm-row{flex-wrap:nowrap;overflow:hidden}
 .pm-pane-item .pm-name{flex:1 1 auto;min-width:0;font-size:13px}
 .pm-pane-item .pm-chip{flex:0 1 auto;min-width:0;max-width:120px}
+.pm-diff-add{display:block;color:var(--ui-green,#3fb950);background:color-mix(in srgb,var(--ui-green,#3fb950) 12%,transparent)}
+.pm-diff-del{display:block;color:var(--ui-danger,#f85149);background:color-mix(in srgb,var(--ui-danger,#f85149) 12%,transparent)}
+.pm-diff-hunk{display:block;color:var(--ui-text-tertiary,inherit)}
+.pm-diff-file{display:block;font-weight:700}
+.pm-diff-meta{display:block;color:var(--ui-text-tertiary,inherit)}
+.pm-pane pre{white-space:pre;max-width:100%;overflow:auto}
+.pm-pane .pm-diff-lines{display:block;width:max-content;min-width:100%}
 `
 
 function ensurePmStyle() {
@@ -192,6 +201,9 @@ const fetchGitStatus = name => door()(`${proj(name)}/git-status`)
 
 const fetchDiff = (name, file) =>
   door()(`${proj(name)}/git/diff?file=${encodeURIComponent(file)}`)
+
+const fetchCommitDiff = (name, sha) =>
+  door()(`${proj(name)}/commits/${encodeURIComponent(sha)}/diff`)
 
 /** stage | unstage | discard — all three take {filepath} and return FileOpResponseDTO. */
 const fileOp = (name, action, file) =>
@@ -402,17 +414,72 @@ function diffLines(text) {
     }
 
     const cls = line.startsWith('+')
-      ? 'text-emerald-600 dark:text-emerald-400'
+      ? 'pm-diff-add'
       : line.startsWith('-')
-        ? 'text-destructive'
+        ? 'pm-diff-del'
         : line.startsWith('@')
-          ? 'text-muted-foreground'
+          ? 'pm-diff-hunk'
           : ''
 
     out.push(createElement('span', { key: `l${i}`, className: cls }, `${line}\n`))
   }
 
   return out.length > 0 ? out : null
+}
+
+/** The path of a `diff --git a/x b/y` line: the b/ side. */
+function diffHeaderPath(line) {
+  const names = line.replace(/^diff --\S+ /, '')
+  // Paths may contain spaces, so an unrenamed file is split at the middle.
+  const middle = (names.length - 1) / 2
+  const left = names.slice(0, middle).replace(/^("?)a\//, '$1b/')
+  const right = names.slice(middle + 1)
+  const path = names[middle] === ' ' && left === right ? right : names.replace(/^.* (?="?b\/)/, '')
+
+  return path.replace(/^"(.*)"$/, '$1').replace(/^b\//, '')
+}
+
+/**
+ * Split `git show --stat --patch` text into coloured lines, at most `limit`
+ * of them. `total` counts every line that would be shown without the limit.
+ */
+function commitDiffLines(text, limit) {
+  const lines = []
+  let inPatch = false
+  // Marker columns of the current hunk: 0 outside a hunk, 1 for `@@`, and one
+  // per parent in a merge's `@@@` hunk. Only outside a hunk are `---`/`+++`
+  // the preamble; inside one they are changed lines.
+  let columns = 0
+
+  for (const line of String(text ?? '').replace(/\n$/, '').split('\n')) {
+    if (/^diff --(git|cc|combined) /.test(line)) {
+      inPatch = true
+      columns = 0
+      lines.push(['pm-diff-file', diffHeaderPath(line)])
+    } else if (!inPatch) {
+      lines.push(['pm-diff-meta', line])
+    } else if (line.startsWith('@@')) {
+      columns = line.match(/^@+/)[0].length - 1
+      lines.push(['pm-diff-hunk', line])
+    } else if (columns === 0) {
+      if (!/^(index |--- |\+\+\+ )/.test(line)) lines.push(['pm-diff-meta', line])
+    } else {
+      const marks = line.slice(0, columns)
+      const cls = marks.includes('+')
+        ? 'pm-diff-add'
+        : marks.includes('-')
+          ? 'pm-diff-del'
+          : line.startsWith('\\')
+            ? 'pm-diff-meta'
+            : ''
+      lines.push([cls, line])
+    }
+  }
+
+  return {
+    rows: lines.slice(0, limit).map(([className, line], i) => createElement('span', { key: `l${i}`, className }, `${line}\n`)),
+    total: lines.length
+  }
 }
 
 function DiffSection({ title, text }) {
@@ -429,7 +496,7 @@ function DiffSection({ title, text }) {
             className:
               'max-h-48 overflow-auto whitespace-pre-wrap rounded border border-border bg-muted p-2 font-mono text-[11px]'
           },
-          body
+          createElement('span', { className: 'pm-diff-lines' }, body)
         )
       : createElement('div', { className: 'text-[11px] text-muted-foreground' }, 'No changes.')
   )
@@ -474,6 +541,52 @@ function DiffBody({ diff }) {
       : null,
     DiffSection({ title: 'Staged', text: payload.staged_diff }),
     DiffSection({ title: 'Working tree', text: payload.worktree_diff })
+  )
+}
+
+/** One commit's stat and patch, capped so a huge commit cannot flood the pane. */
+function CommitDiffBody({ state, onMore }) {
+  const payload = state.data
+
+  if (state.loading) {
+    return createElement('p', { className: 'text-xs text-muted-foreground' }, 'Loading commit…')
+  }
+  if (state.error || !payload?.success) {
+    return createElement(
+      'p',
+      { className: 'text-xs text-destructive', role: 'alert' },
+      state.error || payload?.message || 'Failed to load commit.'
+    )
+  }
+
+  const { rows, total } = commitDiffLines(payload.diff, state.limit)
+  const hidden = total - rows.length
+
+  return createElement(
+    'div',
+    { className: 'space-y-1' },
+    payload.truncated
+      ? createElement(
+          'p',
+          { className: 'text-xs text-destructive', role: 'alert' },
+          'Diff truncated — this commit is larger than the server’s diff limit.'
+        )
+      : null,
+    payload.diff
+      ? createElement(
+          'pre',
+          { className: 'max-h-64 overflow-auto rounded border border-border bg-muted p-2 font-mono text-[11px]' },
+          createElement('span', { className: 'pm-diff-lines' }, rows)
+        )
+      : createElement('div', { className: 'text-[11px] text-muted-foreground' }, 'No changes.'),
+    hidden > 0
+      ? createElement(
+          'div',
+          { className: 'flex items-center gap-2' },
+          createElement('button', { type: 'button', className: 'pm-btn', onClick: onMore }, `Show more (${hidden} more lines)`),
+          createElement('span', { className: 'text-[11px] text-muted-foreground' }, `Showing ${rows.length} of ${total} lines`)
+        )
+      : null
   )
 }
 
@@ -2474,23 +2587,9 @@ function PaneSettings({ storage }) {
   )
 }
 
-/** One commit line of the pane. The age comes before the subject so it stays
- *  visible when the pane is narrow; the author is in the tooltip. */
-const paneCommitRow = commit => {
-  const age = relativeAge(commit.date)
-
-  return createElement(
-    'li',
-    { key: commit.hash, className: 'flex min-w-0 items-baseline gap-1.5' },
-    createElement('code', { className: 'shrink-0 text-[10px] text-muted-foreground' }, String(commit.hash).slice(0, 7)),
-    age ? createElement('span', { className: 'shrink-0 whitespace-nowrap text-[10px] text-muted-foreground/70' }, age) : null,
-    createElement(
-      'span',
-      { className: 'pm-fade flex-1', title: `${commit.message} — ${commit.author}${age ? `, ${age}` : ''}` },
-      commit.message
-    )
-  )
-}
+// Lines of a commit diff shown at first, and added per "Show more".
+const COMMIT_DIFF_LINES = 200
+const COMMIT_DIFF_MORE = 400
 
 /** The open row's files and commits. Mounted only while its row is open, so
  *  a closed row polls nothing. */
@@ -2506,6 +2605,7 @@ function PaneDetail({ projectName, refetchInterval }) {
     staleTime: 30_000
   })
   const [diff, setDiff] = useState(null)
+  const [commitDiff, setCommitDiff] = useState(null)
 
   const toggleDiff = async path => {
     if (diff?.path === path) {
@@ -2521,6 +2621,23 @@ function PaneDetail({ projectName, refetchInterval }) {
       setDiff(prev => (prev?.path === path ? { path, loading: false, data: null, error: errText(err) } : prev))
     }
   }
+
+  const toggleCommit = async hash => {
+    if (commitDiff?.hash === hash) {
+      setCommitDiff(null)
+      return
+    }
+    setCommitDiff({ hash, loading: true, data: null, error: null, limit: COMMIT_DIFF_LINES })
+    try {
+      const data = await fetchCommitDiff(projectName, hash)
+      // Same late-response rule as toggleDiff.
+      setCommitDiff(prev => (prev?.hash === hash ? { ...prev, loading: false, data, error: null } : prev))
+    } catch (err) {
+      setCommitDiff(prev => (prev?.hash === hash ? { ...prev, loading: false, data: null, error: errText(err) } : prev))
+    }
+  }
+
+  const showMoreCommit = () => setCommitDiff(prev => (prev ? { ...prev, limit: prev.limit + COMMIT_DIFF_MORE } : prev))
 
   const note = text => createElement('p', { className: 'text-xs text-muted-foreground' }, text)
   const failure = err => createElement('p', { className: 'text-xs text-destructive', role: 'alert' }, errorText(err))
@@ -2548,6 +2665,37 @@ function PaneDetail({ projectName, refetchInterval }) {
         createElement('code', { className: 'pm-fade flex-1', title: path }, path)
       ),
       open ? createElement('div', { className: 'py-1' }, createElement(DiffBody, { diff })) : null
+    )
+  }
+
+  // The age comes before the subject so it stays visible when the pane is
+  // narrow; the author is in the tooltip.
+  const paneCommitRow = commit => {
+    const age = relativeAge(commit.date)
+    const open = commitDiff?.hash === commit.hash
+
+    return createElement(
+      'li',
+      { key: commit.hash, className: 'min-w-0' },
+      createElement(
+        'button',
+        {
+          type: 'button',
+          'aria-expanded': open,
+          className: 'flex w-full min-w-0 items-baseline gap-1.5 rounded text-left hover:bg-accent/10',
+          onClick: () => toggleCommit(commit.hash)
+        },
+        createElement('code', { className: 'shrink-0 text-[10px] text-muted-foreground' }, String(commit.hash).slice(0, 7)),
+        age ? createElement('span', { className: 'shrink-0 whitespace-nowrap text-[10px] text-muted-foreground/70' }, age) : null,
+        createElement(
+          'span',
+          { className: 'pm-fade flex-1', title: `${commit.message} — ${commit.author}${age ? `, ${age}` : ''}` },
+          commit.message
+        )
+      ),
+      open
+        ? createElement('div', { className: 'py-1' }, createElement(CommitDiffBody, { state: commitDiff, onMore: showMoreCommit }))
+        : null
     )
   }
 

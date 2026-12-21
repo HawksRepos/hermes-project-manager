@@ -24,7 +24,7 @@ a `Projects` sidebar item — it speaks the same REST router.
 A compact, read-only **Projects** panel also opens in the right pane. It polls
 the last recorded scan for branch, ahead/behind and dirty state (its refresh
 button re-scans), and expands a project to show live changed files, inline diffs
-and recent commits. Set the polling interval in **Settings → Plugins**; for any
+and recent commits (click a commit for its coloured diff). Set the polling interval in **Settings → Plugins**; for any
 git action, use the panel's link to the full page.
 
 ## Requirements
@@ -218,6 +218,7 @@ Mounted under `/api/plugins/project-manager` by Hermes; at the root standalone.
 | `POST` | `/projects/{name}/git/unstage` | `{filepath}` | same |
 | `POST` | `/projects/{name}/git/discard` | `{filepath}` | same; `deleted` true only when the file is gone |
 | `GET` | `/projects/{name}/git/diff?file=` | — | `{success, filepath, worktree_diff, staged_diff, binary, truncated, message}` |
+| `GET` | `/projects/{name}/commits/{sha}/diff` | — | `{success, sha, diff, truncated, message}`; read-only, `sha` is 7-40 hex characters |
 
 `worktree_diff` and `staged_diff` are snake_case on the wire, deliberately.
 
