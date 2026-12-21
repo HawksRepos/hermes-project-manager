@@ -60,6 +60,8 @@ function usePersistentState(key, fallback) {
 
 // Layout the host's utility classes cannot express (wrapping card rows,
 // container-based breakpoints). Injected once; uses the host theme vars.
+// .pm-fade's right padding equals its mask width: text that fits ends before
+// the gradient, text that does not runs through the padding and fades.
 const PM_STYLE_ID = 'pm-desktop-style'
 const PM_CSS = `
 .pm-card{border:1px solid var(--ui-stroke-secondary);border-radius:10px;background:color-mix(in srgb,var(--ui-bg-secondary,transparent) 60%,transparent);transition:border-color .15s,box-shadow .15s}
@@ -83,9 +85,11 @@ const PM_CSS = `
 .pm-btn[data-primary="true"]{border-color:var(--ui-stroke-focus)}
 .pm-toolbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
 .pm-toolbar>.pm-search{flex:1 1 220px;min-width:0}
-.pm-pane-item{display:flex;flex-direction:column;gap:2px;width:100%;padding:6px 8px;border-radius:6px;text-align:left;cursor:pointer}
+.pm-fade{min-width:0;overflow:hidden;white-space:nowrap;text-overflow:clip;padding-right:32px;-webkit-mask-image:linear-gradient(to right,#000 calc(100% - 32px),transparent);mask-image:linear-gradient(to right,#000 calc(100% - 32px),transparent)}
+.pm-pane{overflow-x:hidden;min-width:0;overflow-wrap:break-word}
+.pm-pane-item{display:flex;flex-direction:column;gap:2px;min-width:0;overflow:hidden;width:100%;padding:6px 8px;border-radius:6px;text-align:left;cursor:pointer}
 .pm-pane-item:hover{background:color-mix(in srgb,currentColor 6%,transparent)}
-.pm-pane-item .pm-row{flex-wrap:nowrap}
+.pm-pane-item .pm-row{flex-wrap:nowrap;overflow:hidden}
 .pm-pane-item .pm-name{flex:1 1 auto;min-width:0;font-size:13px}
 .pm-pane-item .pm-chip{flex:0 1 auto;min-width:0;max-width:120px}
 `
@@ -575,7 +579,7 @@ function ProjectBranches({ projectName }) {
   )
 }
 
-/** One commit line, shared by the full page and the pane. */
+/** One commit line of the full page. The pane has its own paneCommitRow. */
 const commitRow = commit => {
   const age = relativeAge(commit.date)
 
@@ -2470,6 +2474,24 @@ function PaneSettings({ storage }) {
   )
 }
 
+/** One commit line of the pane. The age comes before the subject so it stays
+ *  visible when the pane is narrow; the author is in the tooltip. */
+const paneCommitRow = commit => {
+  const age = relativeAge(commit.date)
+
+  return createElement(
+    'li',
+    { key: commit.hash, className: 'flex min-w-0 items-baseline gap-1.5' },
+    createElement('code', { className: 'shrink-0 text-[10px] text-muted-foreground' }, String(commit.hash).slice(0, 7)),
+    age ? createElement('span', { className: 'shrink-0 whitespace-nowrap text-[10px] text-muted-foreground/70' }, age) : null,
+    createElement(
+      'span',
+      { className: 'pm-fade flex-1', title: `${commit.message} — ${commit.author}${age ? `, ${age}` : ''}` },
+      commit.message
+    )
+  )
+}
+
 /** The open row's files and commits. Mounted only while its row is open, so
  *  a closed row polls nothing. */
 function PaneDetail({ projectName, refetchInterval }) {
@@ -2509,22 +2531,21 @@ function PaneDetail({ projectName, refetchInterval }) {
 
     return createElement(
       'li',
-      { key: path },
+      { key: path, className: 'min-w-0' },
       createElement(
         'button',
         {
           type: 'button',
           'aria-expanded': open,
-          className: 'flex w-full items-center gap-1.5 rounded text-left hover:bg-accent/10',
-          onClick: () => toggleDiff(path),
-          title: path
+          className: 'flex w-full min-w-0 items-center gap-1.5 rounded text-left hover:bg-accent/10',
+          onClick: () => toggleDiff(path)
         },
         createElement(
           Badge,
           { className: 'w-6 shrink-0 justify-center text-[10px]', variant: isUntracked ? 'muted' : 'outline' },
           isUntracked ? '?' : fileStatus(file)
         ),
-        createElement('code', { className: 'min-w-0 flex-1 truncate' }, path)
+        createElement('code', { className: 'pm-fade flex-1', title: path }, path)
       ),
       open ? createElement('div', { className: 'py-1' }, createElement(DiffBody, { diff })) : null
     )
@@ -2554,7 +2575,7 @@ function PaneDetail({ projectName, refetchInterval }) {
         ? note('Reading commits…')
         : commits.length === 0
           ? note('No commits yet.')
-          : createElement('ul', { className: 'space-y-0.5 text-xs' }, commits.map(commitRow))
+          : createElement('ul', { className: 'space-y-0.5 text-xs' }, commits.map(paneCommitRow))
   )
 }
 
@@ -2596,7 +2617,7 @@ function ProjectsPane({ storage }) {
 
     return createElement(
       'li',
-      { key: project.name },
+      { key: project.name, className: 'min-w-0' },
       createElement(
         'button',
         {
@@ -2609,7 +2630,7 @@ function ProjectsPane({ storage }) {
           'span',
           { className: 'pm-row' },
           createElement('span', { className: 'pm-dot', 'data-state': state, title: state, 'aria-hidden': 'true' }),
-          createElement('span', { className: 'pm-name', title: project.name }, project.name),
+          createElement('span', { className: 'pm-name pm-fade', title: project.name }, project.name),
           createElement(
             'span',
             { className: 'pm-chip', title: branch },
@@ -2624,7 +2645,7 @@ function ProjectsPane({ storage }) {
           'span',
           { className: 'pm-row' },
           project.last_commit_message
-            ? createElement('span', { className: 'pm-meta', title: project.last_commit_message }, project.last_commit_message)
+            ? createElement('span', { className: 'pm-meta pm-fade', title: project.last_commit_message }, project.last_commit_message)
             : null,
           age ? createElement('span', { className: 'pm-meta', style: { flex: '0 0 auto' } }, `· ${age}`) : null
         )
@@ -2635,7 +2656,7 @@ function ProjectsPane({ storage }) {
 
   return createElement(
     'div',
-    { className: 'flex h-full flex-col gap-2 overflow-y-auto p-2' },
+    { className: 'pm-pane flex h-full flex-col gap-2 overflow-y-auto p-2' },
     createElement(
       'div',
       { className: 'flex items-center gap-1.5' },

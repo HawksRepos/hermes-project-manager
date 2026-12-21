@@ -1521,6 +1521,104 @@ await scenario('N: a failed list read is shown in the pane', async () => {
   assert.ok(text().includes('scan unavailable'), 'the failure is not shown')
 })
 
+// jsdom has no layout, so these pin the classes, the titles and the CSS that
+// make a pane row a single fading line.
+const LONG_NAME = `project-${'n'.repeat(200)}`
+const LONG_SUBJECT = `feat: ${'a very long commit subject '.repeat(10)}end`
+const LONG_PATH = `src/${'deeply/nested/'.repeat(16)}file.js`
+
+const mountLongPane = async () => {
+  const name = encodeURIComponent(LONG_NAME)
+
+  stubs.set('GET /projects?page=1&page_size=27', {
+    ...PROJECTS,
+    projects: [{ ...PROJECTS.projects[1], last_commit_message: LONG_SUBJECT, name: LONG_NAME }],
+    total: 1
+  })
+  stubs.set(`GET /projects/${name}/git-status`, {
+    ...STATUS,
+    modified_files: [{ index_status: ' ', path: LONG_PATH, worktree_status: 'M' }]
+  })
+  stubs.set(`GET /projects/${name}/commits`, {
+    commits: [{ author: 'Ada', date: isoAgo(3 * HOUR_MS), hash: 'abc1234def5678', message: LONG_SUBJECT }]
+  })
+  await mount({ pane: true })
+  await click(container.querySelector('.pm-pane-item'))
+}
+
+// The innermost elements whose whole text is `value`.
+const leavesWith = value =>
+  [...container.querySelectorAll('*')].filter(node => node.children.length === 0 && node.textContent === value)
+
+await scenario('N: long names, subjects and paths fade on one line and keep the full text in a title', async () => {
+  assert.ok(LONG_SUBJECT.length > 200, 'the fixture subject is not long enough')
+  await mountLongPane()
+
+  const commitTitle = `${LONG_SUBJECT} — Ada, ${intlAge(-3, 'hour')}`
+
+  for (const [value, titles] of [
+    [LONG_NAME, [LONG_NAME]],
+    // The project's last commit, then the same commit in the open row's list.
+    [LONG_SUBJECT, [LONG_SUBJECT, commitTitle]],
+    [LONG_PATH, [LONG_PATH]]
+  ]) {
+    const nodes = leavesWith(value)
+
+    assert.deepEqual(nodes.map(node => node.getAttribute('title')), titles, 'a long text has no full-text title')
+    for (const node of nodes) {
+      assert.ok(node.classList.contains('pm-fade'), `a long text does not fade: class="${node.className}"`)
+      assert.ok(!node.classList.contains('truncate'), 'a fading text also has an ellipsis')
+    }
+  }
+
+  const wrapping = [...container.querySelectorAll('*')].filter(node =>
+    /(^|\s)(whitespace-(pre-wrap|pre-line|normal|break-spaces)|break-(words|all)|flex-wrap)(\s|$)/.test(node.getAttribute('class') ?? '')
+  )
+
+  assert.deepEqual(wrapping.map(node => node.className), [], 'a pane row can wrap')
+})
+
+await scenario('N: the pane root never scrolls sideways and the fade CSS is injected', async () => {
+  // Drop the copy an earlier scenario injected, so this mount must inject it.
+  document.getElementById('pm-desktop-style')?.remove()
+  await mount({ pane: true })
+
+  assert.ok(container.firstElementChild.classList.contains('pm-pane'), 'the pane root has no pm-pane class')
+
+  const css = document.getElementById('pm-desktop-style')?.textContent ?? ''
+  const rule = selector => css.split('\n').find(line => line.startsWith(`${selector}{`)) ?? ''
+
+  assert.match(rule('.pm-fade'), /white-space:nowrap/, '.pm-fade can wrap')
+  assert.match(rule('.pm-fade'), /overflow:hidden/, '.pm-fade does not clip')
+  assert.match(rule('.pm-fade'), /[;{]mask-image:linear-gradient\(/, '.pm-fade has no mask gradient')
+  assert.match(rule('.pm-fade'), /-webkit-mask-image:linear-gradient\(/, '.pm-fade has no prefixed mask gradient')
+  assert.match(rule('.pm-pane'), /overflow-x:hidden/, '.pm-pane can scroll sideways')
+})
+
+await scenario('N: a pane commit row is hash, age, subject; the full page keeps author and age last', async () => {
+  const age = intlAge(-3, 'hour')
+
+  await mountLongPane()
+
+  const paneRow = leavesWith('abc1234')[0]?.closest('li')
+
+  assert.ok(paneRow, 'the pane renders no commit row')
+  assert.deepEqual([...paneRow.children].map(node => node.textContent), ['abc1234', age, LONG_SUBJECT])
+  assert.ok(paneRow.children[0].classList.contains('shrink-0'), 'the hash can shrink')
+  assert.ok(paneRow.children[1].classList.contains('shrink-0'), 'the age can shrink')
+
+  stubCommitDates({ [LONG_SUBJECT]: isoAgo(3 * HOUR_MS) })
+  await mount()
+  await selectProject('beta')
+
+  const section = await openDisclosure('Recent commits')
+  const pageRow = section.querySelector('li')
+
+  assert.deepEqual([...pageRow.children].map(node => node.textContent), ['0bc1234', LONG_SUBJECT, `Ada · ${age}`])
+  assert.equal(pageRow.getAttribute('title'), LONG_SUBJECT, 'the full page row changed its title')
+  assert.equal(container.querySelector('.pm-fade'), null, 'the fade leaked onto the full page')
+})
+
 // ── report ──────────────────────────────────────────────────────────────────
 if (root) {
   await act(async () => root.unmount())
