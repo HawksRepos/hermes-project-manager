@@ -8,7 +8,8 @@
 // EDIT: api.js (REST layer), page.js (list page) and working-tree.js (per-file
 // git panel) stay on disk as the readable originals — THIS file is what runs.
 // Change the split file AND the matching section below.
-// The right-pane section [3b] has no split original; it lives only here.
+// The right-pane section [3b] (the Projects and Activity tabs) has no split
+// original; it lives only here.
 //
 // One deliberate deviation from the split sources: the list's query key is
 // rooted at PM_QUERY_ROOT (see projectsKey), so a panel mutation invalidates
@@ -94,6 +95,20 @@ const PM_CSS = `
 .pm-pane-item .pm-row{flex-wrap:nowrap;overflow:hidden}
 .pm-pane-item .pm-name{flex:1 1 auto;min-width:0;font-size:13px}
 .pm-pane-item .pm-chip{flex:0 1 auto;min-width:0;max-width:120px}
+.pm-tab{font-size:12px;font-weight:500;padding:3px 8px;border-bottom:2px solid transparent;color:var(--ui-text-secondary,inherit);cursor:pointer;white-space:nowrap}
+.pm-tab[aria-selected="true"]{border-bottom-color:var(--ui-accent,#58a6ff);color:inherit}
+button.pm-chip{background:transparent;cursor:pointer}
+button.pm-chip[aria-pressed="true"]{border-color:var(--ui-accent,#58a6ff);background:color-mix(in srgb,var(--ui-accent,#58a6ff) 14%,transparent)}
+.pm-type{--pm-c:var(--ui-text-secondary,currentColor);flex:0 0 auto;font-size:10px;line-height:1.4;padding:0 5px;border-radius:999px;white-space:nowrap;color:var(--pm-c);border:1px solid color-mix(in srgb,var(--pm-c) 45%,transparent);background:color-mix(in srgb,var(--pm-c) 12%,transparent)}
+.pm-type[data-type="request"]{--pm-c:var(--ui-accent,#58a6ff)}
+.pm-type[data-type="feat"]{--pm-c:var(--ui-green,#3fb950)}
+.pm-type[data-type="fix"]{--pm-c:var(--ui-orange,#d29922)}
+.pm-type[data-type="revert"]{--pm-c:var(--ui-danger,#f85149)}
+.pm-type[data-type="system"]{--pm-c:color-mix(in srgb,var(--ui-accent,#58a6ff) 55%,var(--ui-text-secondary,currentColor))}
+.pm-type[data-type="init"]{--pm-c:color-mix(in srgb,var(--ui-green,#3fb950) 55%,var(--ui-text-secondary,currentColor))}
+.pm-type[data-type="routine"]{--pm-c:var(--ui-text-tertiary,currentColor)}
+.pm-activity-row{border-left:2px solid transparent;border-radius:4px;padding:1px 4px}
+.pm-activity-row[data-fresh="true"]{border-left-color:var(--ui-accent,#58a6ff);background:color-mix(in srgb,var(--ui-accent,#58a6ff) 14%,transparent)}
 .pm-diff-add{display:block;color:var(--ui-green,#3fb950);background:color-mix(in srgb,var(--ui-green,#3fb950) 12%,transparent)}
 .pm-diff-del{display:block;color:var(--ui-danger,#f85149);background:color-mix(in srgb,var(--ui-danger,#f85149) 12%,transparent)}
 .pm-diff-hunk{display:block;color:var(--ui-text-tertiary,inherit)}
@@ -204,6 +219,18 @@ const fetchDiff = (name, file) =>
 
 const fetchCommitDiff = (name, sha) =>
   door()(`${proj(name)}/commits/${encodeURIComponent(sha)}/diff`)
+
+/** The newest commits of every project. The filters go to the server, which
+ *  applies them before its cap, so a rare type or a quiet repo is not lost
+ *  behind newer commits. A filter that is not set is left out of the URL. */
+const fetchActivity = (limit = 100, { types = [], repo = '' } = {}) => {
+  const query = [`limit=${limit}`]
+
+  if (types.length) query.push(`type=${types.map(encodeURIComponent).join(',')}`)
+  if (repo) query.push(`repo=${encodeURIComponent(repo)}`)
+
+  return door()(`/activity?${query.join('&')}`)
+}
 
 /** stage | unstage | discard — all three take {filepath} and return FileOpResponseDTO. */
 const fileOp = (name, action, file) =>
@@ -2552,8 +2579,9 @@ function ProjectsPage() {
 }
 
 // ── [3b] PROJECTS PANE ─────────────────────────────────────────────────────
-// Compact right-pane view of the same data. READ-ONLY on purpose: the only
-// POST it makes is the cache bust behind Refresh. Every git action stays on
+// Compact right-pane view of the same data, plus an Activity tab with the
+// newest commits of all projects. READ-ONLY on purpose: the only POST it
+// makes is the cache bust behind Refresh. Every git action stays on
 // the full page, which owns the confirms.
 const PANE_REFRESH = [[15, '15 s'], [30, '30 s'], [60, '1 min'], [300, '5 min']]
 
@@ -2591,6 +2619,33 @@ function PaneSettings({ storage }) {
 const COMMIT_DIFF_LINES = 200
 const COMMIT_DIFF_MORE = 400
 
+/** The one open commit diff of a list, keyed by repo and hash. */
+function useCommitDiff() {
+  const [open, setOpen] = useState(null)
+  const isFor = (state, repo, hash) => state?.repo === repo && state?.hash === hash
+
+  const toggle = async (repo, hash) => {
+    if (isFor(open, repo, hash)) {
+      setOpen(null)
+      return
+    }
+    // Drop a late response whose row was closed or moved on meanwhile.
+    const settle = result =>
+      setOpen(prev => (isFor(prev, repo, hash) ? { ...prev, loading: false, data: null, error: null, ...result } : prev))
+
+    setOpen({ repo, hash, loading: true, data: null, error: null, limit: COMMIT_DIFF_LINES })
+    try {
+      settle({ data: await fetchCommitDiff(repo, hash) })
+    } catch (err) {
+      settle({ error: errText(err) })
+    }
+  }
+
+  const showMore = () => setOpen(prev => (prev ? { ...prev, limit: prev.limit + COMMIT_DIFF_MORE } : prev))
+
+  return { open, toggle, showMore }
+}
+
 /** The open row's files and commits. Mounted only while its row is open, so
  *  a closed row polls nothing. */
 function PaneDetail({ projectName, refetchInterval }) {
@@ -2605,7 +2660,7 @@ function PaneDetail({ projectName, refetchInterval }) {
     staleTime: 30_000
   })
   const [diff, setDiff] = useState(null)
-  const [commitDiff, setCommitDiff] = useState(null)
+  const commitDiff = useCommitDiff()
 
   const toggleDiff = async path => {
     if (diff?.path === path) {
@@ -2621,23 +2676,6 @@ function PaneDetail({ projectName, refetchInterval }) {
       setDiff(prev => (prev?.path === path ? { path, loading: false, data: null, error: errText(err) } : prev))
     }
   }
-
-  const toggleCommit = async hash => {
-    if (commitDiff?.hash === hash) {
-      setCommitDiff(null)
-      return
-    }
-    setCommitDiff({ hash, loading: true, data: null, error: null, limit: COMMIT_DIFF_LINES })
-    try {
-      const data = await fetchCommitDiff(projectName, hash)
-      // Same late-response rule as toggleDiff.
-      setCommitDiff(prev => (prev?.hash === hash ? { ...prev, loading: false, data, error: null } : prev))
-    } catch (err) {
-      setCommitDiff(prev => (prev?.hash === hash ? { ...prev, loading: false, data: null, error: errText(err) } : prev))
-    }
-  }
-
-  const showMoreCommit = () => setCommitDiff(prev => (prev ? { ...prev, limit: prev.limit + COMMIT_DIFF_MORE } : prev))
 
   const note = text => createElement('p', { className: 'text-xs text-muted-foreground' }, text)
   const failure = err => createElement('p', { className: 'text-xs text-destructive', role: 'alert' }, errorText(err))
@@ -2672,7 +2710,7 @@ function PaneDetail({ projectName, refetchInterval }) {
   // narrow; the author is in the tooltip.
   const paneCommitRow = commit => {
     const age = relativeAge(commit.date)
-    const open = commitDiff?.hash === commit.hash
+    const open = commitDiff.open?.hash === commit.hash
 
     return createElement(
       'li',
@@ -2683,7 +2721,7 @@ function PaneDetail({ projectName, refetchInterval }) {
           type: 'button',
           'aria-expanded': open,
           className: 'flex w-full min-w-0 items-baseline gap-1.5 rounded text-left hover:bg-accent/10',
-          onClick: () => toggleCommit(commit.hash)
+          onClick: () => commitDiff.toggle(projectName, commit.hash)
         },
         createElement('code', { className: 'shrink-0 text-[10px] text-muted-foreground' }, String(commit.hash).slice(0, 7)),
         age ? createElement('span', { className: 'shrink-0 whitespace-nowrap text-[10px] text-muted-foreground/70' }, age) : null,
@@ -2694,7 +2732,7 @@ function PaneDetail({ projectName, refetchInterval }) {
         )
       ),
       open
-        ? createElement('div', { className: 'py-1' }, createElement(CommitDiffBody, { state: commitDiff, onMore: showMoreCommit }))
+        ? createElement('div', { className: 'py-1' }, createElement(CommitDiffBody, { state: commitDiff.open, onMore: commitDiff.showMore }))
         : null
     )
   }
@@ -2727,13 +2765,9 @@ function PaneDetail({ projectName, refetchInterval }) {
   )
 }
 
-function ProjectsPane({ storage }) {
-  useEffect(ensurePmStyle, [])
-  const client = useQueryClient()
-  const [refetchInterval] = useState(() => paneRefreshSeconds(storage) * 1000)
+/** The Projects tab. Mounted only while it is shown, so it polls only then. */
+function ProjectsList({ refetchInterval }) {
   const [openName, setOpenName] = useState(null)
-  const [busy, setBusy] = useState(false)
-  const [refreshError, setRefreshError] = useState(null)
 
   // 27 is the largest page the backend accepts.
   const { data, isPending, error } = useQuery({
@@ -2742,19 +2776,6 @@ function ProjectsPane({ storage }) {
     refetchInterval
   })
   const projects = data?.projects ?? []
-
-  const onRefresh = async () => {
-    setBusy(true)
-    setRefreshError(null)
-    try {
-      await refreshProjects()
-      await client.invalidateQueries({ queryKey: PM_QUERY_ROOT })
-    } catch (err) {
-      setRefreshError(errText(err))
-    } finally {
-      setBusy(false)
-    }
-  }
 
   const row = project => {
     const open = openName === project.name
@@ -2804,19 +2825,7 @@ function ProjectsPane({ storage }) {
 
   return createElement(
     'div',
-    { className: 'pm-pane flex h-full flex-col gap-2 overflow-y-auto p-2' },
-    createElement(
-      'div',
-      { className: 'flex items-center gap-1.5' },
-      createElement('h2', { className: 'min-w-0 flex-1 truncate text-sm font-medium' }, 'Projects'),
-      createElement(
-        'button',
-        { type: 'button', className: 'pm-btn', 'aria-label': 'Refresh projects', title: 'Refresh', disabled: busy, onClick: onRefresh },
-        createElement(Codicon, { name: 'refresh', size: '0.9em' })
-      ),
-      createElement('button', { type: 'button', className: 'pm-btn', onClick: () => host.navigate('/projects') }, 'Open full page')
-    ),
-    refreshError ? createElement('p', { className: 'text-xs text-destructive', role: 'alert' }, refreshError) : null,
+    { className: 'flex min-w-0 flex-col gap-2' },
     error ? createElement('p', { className: 'text-xs text-destructive', role: 'alert' }, errorText(error)) : null,
     isPending ? createElement('p', { className: 'text-xs text-muted-foreground' }, 'Loading projects…') : null,
     !isPending && !error && projects.length === 0
@@ -2826,6 +2835,209 @@ function ProjectsPane({ storage }) {
     data?.total > projects.length
       ? createElement('p', { className: 'text-xs text-muted-foreground' }, `Showing ${projects.length} of ${data.total}.`)
       : null
+  )
+}
+
+// A commit younger than this is highlighted in the Activity tab.
+const ACTIVITY_FRESH_MS = 10 * 60 * 1000
+const NO_FILTERS = { types: [], repo: '' }
+
+/** The stored Activity filters, or none for anything of the wrong shape. */
+const storedActivityFilters = storage => {
+  const stored = storage?.get?.('activityFilters', NO_FILTERS)
+  const valid =
+    Array.isArray(stored?.types) && stored.types.every(type => typeof type === 'string') && typeof stored.repo === 'string'
+
+  return valid ? { types: [...new Set(stored.types)], repo: stored.repo } : NO_FILTERS
+}
+
+/** The Activity tab: the newest commits of all projects. GET requests only.
+ *  Mounted only while it is shown, so it polls only then. */
+function ActivityView({ storage, refetchInterval }) {
+  const [filters, setFilters] = useState(() => storedActivityFilters(storage))
+  // The filters are part of the query: the server applies them before its cap.
+  const askedTypes = [...filters.types].sort()
+  // Reading dataUpdatedAt makes React Query re-render on every poll, also when
+  // the commits are the same, so the ages and the highlight do not go stale.
+  const { data, isPending, error, dataUpdatedAt: _tick } = useQuery({
+    queryKey: [...PM_QUERY_ROOT, 'activity', askedTypes.join(','), filters.repo],
+    queryFn: () => fetchActivity(100, { types: askedTypes, repo: filters.repo }),
+    refetchInterval
+  })
+  // The last answer stays on screen while a changed filter is fetched, and the
+  // types seen so far stay on offer, so a filtered list can be widened again.
+  const [kept, setKept] = useState({ data: undefined, seen: [] })
+  const diff = useCommitDiff()
+
+  useEffect(() => {
+    if (!data) return
+
+    setKept(prev => {
+      const seen = [...new Set([...prev.seen, ...(data.commits ?? []).map(commit => commit.type).filter(Boolean)])].sort()
+
+      return { data, seen: seen.join() === prev.seen.join() ? prev.seen : seen }
+    })
+  }, [data])
+
+  const answer = data ?? kept.data
+  const commits = answer?.commits ?? []
+  const failed = answer?.failed ?? []
+  // Stored filters stay on offer when the data no longer has them, so they
+  // can be switched off.
+  const types = [...new Set([...kept.seen, ...commits.map(commit => commit.type).filter(Boolean), ...filters.types])].sort()
+  const repos = [...new Set([...(answer?.repos ?? []), ...(filters.repo ? [filters.repo] : [])])]
+  const filtering = filters.types.length > 0 || filters.repo !== ''
+  // The server has filtered already; this keeps the rows right in the moment
+  // before the answer for a changed filter arrives.
+  const shown = commits.filter(
+    commit =>
+      (filters.types.length === 0 || filters.types.includes(commit.type)) && (!filters.repo || commit.repo === filters.repo)
+  )
+
+  const changeFilters = next => {
+    setFilters(next)
+    storage?.set?.('activityFilters', next)
+  }
+  const toggleType = type =>
+    changeFilters({
+      ...filters,
+      types: filters.types.includes(type) ? filters.types.filter(other => other !== type) : [...filters.types, type]
+    })
+
+  const note = text => createElement('p', { className: 'text-xs text-muted-foreground' }, text)
+
+  // As in paneCommitRow, the age comes before the subject so it stays visible.
+  const row = commit => {
+    const age = relativeAge(commit.date)
+    const fresh = Date.now() - Date.parse(commit.date) < ACTIVITY_FRESH_MS
+    const open = diff.open?.repo === commit.repo && diff.open?.hash === commit.hash
+
+    return createElement(
+      'li',
+      { key: `${commit.repo} ${commit.hash}`, className: 'pm-activity-row min-w-0', 'data-fresh': fresh ? 'true' : undefined },
+      createElement(
+        'button',
+        {
+          type: 'button',
+          'aria-expanded': open,
+          className: 'flex w-full min-w-0 items-baseline gap-1.5 rounded text-left hover:bg-accent/10',
+          onClick: () => diff.toggle(commit.repo, commit.hash)
+        },
+        commit.type ? createElement('span', { className: 'pm-type', 'data-type': commit.type }, commit.type) : null,
+        createElement('span', { className: 'pm-meta shrink-0', style: { maxWidth: '96px' }, title: commit.repo }, commit.repo),
+        age ? createElement('span', { className: 'shrink-0 whitespace-nowrap text-[10px] text-muted-foreground/70' }, age) : null,
+        createElement(
+          'span',
+          { className: 'pm-fade flex-1', title: `${commit.subject} — ${commit.author}, ${commit.short}${age ? `, ${age}` : ''}` },
+          commit.subject
+        )
+      ),
+      open
+        ? createElement('div', { className: 'py-1' }, createElement(CommitDiffBody, { state: diff.open, onMore: diff.showMore }))
+        : null
+    )
+  }
+
+  return createElement(
+    'div',
+    { className: 'flex min-w-0 flex-col gap-2' },
+    createElement(
+      'div',
+      { className: 'pm-row' },
+      types.map(type =>
+        createElement(
+          'button',
+          {
+            key: type,
+            type: 'button',
+            className: 'pm-chip',
+            'aria-pressed': filters.types.includes(type),
+            onClick: () => toggleType(type)
+          },
+          createElement('span', null, type)
+        )
+      ),
+      createElement(
+        'select',
+        {
+          'aria-label': 'Filter by repo',
+          className: 'min-w-0 max-w-full rounded border border-[var(--ui-stroke-secondary)] bg-background px-1 py-0.5 text-xs outline-none focus:border-[var(--ui-stroke-focus)]',
+          value: filters.repo,
+          onChange: event => changeFilters({ ...filters, repo: event.target.value })
+        },
+        createElement('option', { value: '' }, 'All repos'),
+        repos.map(repo => createElement('option', { key: repo, value: repo }, repo))
+      ),
+      filtering
+        ? createElement('button', { type: 'button', className: 'pm-btn', onClick: () => changeFilters(NO_FILTERS) }, 'Clear')
+        : null
+    ),
+    error ? createElement('p', { className: 'text-xs text-destructive', role: 'alert' }, errorText(error)) : null,
+    isPending && !answer ? note('Loading activity…') : null,
+    failed.length ? note(`Could not read: ${failed.join(', ')}`) : null,
+    !isPending && !error && commits.length === 0 ? note(filtering ? 'No commits match the filters.' : 'No activity yet.') : null,
+    !isPending && commits.length > 0 && shown.length === 0 ? note('No commits match the filters.') : null,
+    shown.length ? createElement('ul', { className: 'space-y-0.5 text-xs' }, shown.map(row)) : null
+  )
+}
+
+const PANE_VIEWS = [['projects', 'Projects'], ['activity', 'Activity']]
+
+/** The pane's shell: the header with the tabs, and the chosen view below it. */
+function ProjectsPane({ storage }) {
+  useEffect(ensurePmStyle, [])
+  const client = useQueryClient()
+  const [refetchInterval] = useState(() => paneRefreshSeconds(storage) * 1000)
+  const [view, setView] = useState(() => (storage?.get?.('paneView', 'projects') === 'activity' ? 'activity' : 'projects'))
+  const [busy, setBusy] = useState(false)
+  const [refreshError, setRefreshError] = useState(null)
+
+  const onRefresh = async () => {
+    setBusy(true)
+    setRefreshError(null)
+    try {
+      await refreshProjects()
+      await client.invalidateQueries({ queryKey: PM_QUERY_ROOT })
+    } catch (err) {
+      setRefreshError(errText(err))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const chooseView = next => {
+    setView(next)
+    storage?.set?.('paneView', next)
+  }
+
+  return createElement(
+    'div',
+    { className: 'pm-pane flex h-full flex-col gap-2 overflow-y-auto p-2' },
+    createElement(
+      'div',
+      { className: 'flex items-center gap-1.5' },
+      createElement(
+        'div',
+        { role: 'tablist', 'aria-label': 'Pane view', className: 'flex min-w-0 flex-1 items-center gap-1' },
+        PANE_VIEWS.map(([id, label]) =>
+          createElement(
+            'button',
+            { key: id, type: 'button', role: 'tab', 'aria-selected': view === id, className: 'pm-tab', onClick: () => chooseView(id) },
+            label
+          )
+        )
+      ),
+      createElement(
+        'button',
+        { type: 'button', className: 'pm-btn', 'aria-label': 'Refresh projects', title: 'Refresh', disabled: busy, onClick: onRefresh },
+        createElement(Codicon, { name: 'refresh', size: '0.9em' })
+      ),
+      createElement('button', { type: 'button', className: 'pm-btn', onClick: () => host.navigate('/projects') }, 'Open full page')
+    ),
+    refreshError ? createElement('p', { className: 'text-xs text-destructive', role: 'alert' }, refreshError) : null,
+    view === 'activity'
+      ? createElement(ActivityView, { storage, refetchInterval })
+      : createElement(ProjectsList, { refetchInterval })
   )
 }
 

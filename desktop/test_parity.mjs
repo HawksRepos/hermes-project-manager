@@ -391,6 +391,46 @@ const WATCH_PATHS = {
   ]
 }
 
+const HOUR_MS = 3600000
+const DAY_MS = 24 * HOUR_MS
+const isoAgo = ms => new Date(Date.now() - ms).toISOString()
+
+// GET /activity — the newest commits of all repos, newest first.
+const ACTIVITY = {
+  commits: [
+    ['alpha', 'feat', 'feat: add the activity feed', 'Ada', 2 * 60_000],
+    ['beta', 'fix', 'fix: keep the age visible', 'Grace', 3 * HOUR_MS],
+    ['beta', 'docs', 'docs: describe the pane', 'Ada', 5 * HOUR_MS],
+    ['alpha', null, 'Merge branch main', 'Grace', DAY_MS],
+    ['gamma', 'fix', 'fix(scan): skip bare repos', 'Linus', 2 * DAY_MS],
+    ['gamma', 'feat', 'feat: first scan', 'Linus', 5 * DAY_MS]
+  ].map(([repo, type, subject, author, age], i) => {
+    const hash = `${i}c1d2e3f`.repeat(5)
+
+    return { author, date: isoAgo(age), hash, repo, short: hash.slice(0, 7), subject, type }
+  }),
+  failed: [],
+  limit: 100,
+  repos: ['alpha', 'beta', 'gamma'],
+  skipped: 0
+}
+
+// What the server does with ?type= and ?repo=: it filters, the pane does not
+// have to. "other" is a commit without a type, as in the backend.
+function serverActivity(path) {
+  const params = new URL(path, 'http://x').searchParams
+  const types = (params.get('type') ?? '').split(',').filter(Boolean)
+  const repos = (params.get('repo') ?? '').split(',').filter(Boolean)
+
+  return {
+    ...ACTIVITY,
+    commits: ACTIVITY.commits.filter(
+      commit =>
+        (!types.length || types.includes(commit.type ?? 'other')) && (!repos.length || repos.includes(commit.repo))
+    )
+  }
+}
+
 // The contract error the worktree routes answer with — the REST door re-throws
 // it as `400: {json}`, and the code is the actionable half.
 const WORKTREE_DIRTY_ERROR =
@@ -421,6 +461,7 @@ function defaultResponder(path, opts) {
     if (path.endsWith('/branches')) return PROJECT_BRANCHES
     if (path.endsWith('/commits')) return COMMITS
     if (path === '/watch-paths') return WATCH_PATHS
+    if (path.startsWith('/activity?')) return serverActivity(path)
     if (path.startsWith('/watch-paths/suggest')) return { suggestions: [] }
 
     return {}
@@ -484,7 +525,17 @@ const contributions = []
 
 const externalCalls = []
 
-mod.default.register({
+// ctx.storage: JSON round-trips like a persisted store. mount() clears it.
+const stored = new Map()
+const paneStorage = {
+  clear: () => stored.clear(),
+  get: (key, fallback) => (stored.has(key) ? JSON.parse(stored.get(key)) : fallback),
+  set: (key, value) => stored.set(key, JSON.stringify(value))
+}
+
+// Kept in a variable so a scenario can model a host without ctx.storage.
+const pluginCtx = {
+  storage: paneStorage,
   os: {
     openExternal: url => {
       externalCalls.push(url)
@@ -505,7 +556,9 @@ mod.default.register({
       return Promise.reject(error)
     }
   }
-})
+}
+
+mod.default.register(pluginCtx)
 
 const route = contributions.find(c => c.area === 'routes')
 
@@ -588,7 +641,10 @@ const paneRoute = contributions.find(c => c.area === 'panes')
 
 async function mount({ keepUiState = false, pane = false } = {}) {
   // Each scenario starts from a fresh UI state unless it tests persistence.
-  if (!keepUiState) window.localStorage.clear()
+  if (!keepUiState) {
+    window.localStorage.clear()
+    paneStorage.clear()
+  }
   if (root) {
     await act(async () => root.unmount())
     container.remove()
@@ -934,9 +990,6 @@ await scenario('I: the Recent commits section reads /commits and renders the com
 
 // The relative ages. The dates are built from Date.now() inside the scenario,
 // and the expected text comes from Intl itself, so neither goes stale.
-const HOUR_MS = 3600000
-const DAY_MS = 24 * HOUR_MS
-const isoAgo = ms => new Date(Date.now() - ms).toISOString()
 const intlAge = (value, unit) =>
   new Intl.RelativeTimeFormat(undefined, { numeric: 'auto', style: 'short' }).format(value, unit)
 
@@ -1880,6 +1933,428 @@ await scenario('N: the diff CSS is injected and uses theme variables', async () 
   assert.match(rule('.pm-pane pre'), /white-space:pre[;}]/, 'a diff wraps in the pane')
   assert.match(rule('.pm-pane pre'), /max-width:100%/, 'a diff can widen the pane')
   assert.match(rule('.pm-pane pre'), /overflow:auto/, 'a diff does not scroll in its own box')
+})
+
+// O. The pane's Activity tab: the newest commits of all projects, read-only.
+const ACTIVITY_PATH = '/activity?limit=100'
+const PANE_PROJECTS_KEY = 'pm/projects/pane'
+const tab = label => [...container.querySelectorAll('[role="tab"]')].find(node => node.textContent === label)
+const selectedTab = () => container.querySelector('[role="tab"][aria-selected="true"]')?.textContent
+// The activity query key also holds the filters; the tests only care about the root.
+const askedKeys = () =>
+  new Set(queries.map(config => (config.queryKey[1] === 'activity' ? 'pm/activity' : config.queryKey.join('/'))))
+const activityQueries = () => queries.filter(config => config.queryKey[1] === 'activity')
+const activityCalls = () => restLog.filter(call => call.method === 'GET' && call.path.startsWith('/activity?')).map(call => call.path)
+const activityRows = () => [...container.querySelectorAll('li')]
+const rowSubjects = () => activityRows().map(row => row.querySelector('.pm-fade').textContent)
+const subjectsOf = (...indexes) => indexes.map(i => ACTIVITY.commits[i].subject)
+const activityRow = i => activityRows().find(row => row.querySelector('.pm-fade').textContent === ACTIVITY.commits[i].subject)
+const activityButton = i => activityRow(i)?.querySelector('button')
+const filterChips = () => [...container.querySelectorAll('button.pm-chip')]
+const filterChip = type => filterChips().find(chip => chip.textContent === type)
+const pressedChips = () => filterChips().filter(chip => chip.getAttribute('aria-pressed') === 'true').map(chip => chip.textContent)
+const repoSelect = () => byLabel('Filter by repo')
+const activityDiffPath = i => `/projects/${ACTIVITY.commits[i].repo}/commits/${ACTIVITY.commits[i].hash}/diff`
+
+// Mount the pane on the Activity tab, with `stored` already in ctx.storage.
+const mountActivity = async (stored = {}) => {
+  paneStorage.clear()
+  for (const [key, value] of Object.entries({ paneView: 'activity', ...stored })) paneStorage.set(key, value)
+  await mount({ keepUiState: true, pane: true })
+}
+
+await scenario('O: Projects is the default tab, and only the shown tab is queried', async () => {
+  await mount({ pane: true })
+
+  assert.ok(container.querySelector('[role="tablist"]'), 'the pane has no tab list')
+  assert.deepEqual([...container.querySelectorAll('[role="tab"]')].map(node => node.textContent), ['Projects', 'Activity'])
+  assert.equal(selectedTab(), 'Projects')
+  assert.equal(callsTo('GET', ACTIVITY_PATH).length, 0, 'Activity was read while Projects is showing')
+
+  queries.length = 0
+  await click(tab('Activity'))
+
+  assert.equal(selectedTab(), 'Activity')
+  assert.equal(tab('Projects').getAttribute('aria-selected'), 'false')
+  assert.equal(callsTo('GET', ACTIVITY_PATH).length, 1, 'the Activity tab did not read /activity?limit=100')
+  assert.equal(container.querySelector('.pm-pane-item'), null, 'the project list is still mounted')
+
+  // A re-render of the open tab must not ask for the other tab's query.
+  await click(filterChip('fix'))
+  assert.deepEqual([...askedKeys()], ['pm/activity'], 'the projects query is still asked while Activity is showing')
+})
+
+await scenario('O: Activity polls at the pane interval and stops when it is left or unmounted', async () => {
+  await mountActivity({ paneRefreshSeconds: 60 })
+
+  assert.equal(activityQueries()[0].refetchInterval, 60_000)
+  assert.ok(!askedKeys().has(PANE_PROJECTS_KEY), 'the projects query runs behind Activity')
+
+  queries.length = 0
+  await click(tab('Projects'))
+  await click(container.querySelector('.pm-pane-item'))
+
+  assert.ok(askedKeys().has(PANE_PROJECTS_KEY), 'the project list did not come back')
+  assert.ok(!askedKeys().has('pm/activity'), 'Activity is still queried after switching back')
+
+  await click(tab('Activity'))
+  await act(async () => root.render(null))
+  queries.length = 0
+  restLog.length = 0
+  await flush(20)
+
+  assert.equal(queries.length, 0, 'an unmounted pane still renders a query')
+  assert.deepEqual(restLog, [], 'an unmounted pane still sends requests')
+})
+
+await scenario('O: rows are newest first with type chip, repo, age and subject', async () => {
+  await mountActivity()
+
+  assert.deepEqual(rowSubjects(), ACTIVITY.commits.map(commit => commit.subject))
+  assert.deepEqual(
+    [...activityButton(1).children].map(node => node.textContent),
+    ['fix', 'beta', intlAge(-3, 'hour'), ACTIVITY.commits[1].subject]
+  )
+  assert.equal(activityButton(1).querySelector('.pm-type').getAttribute('data-type'), 'fix')
+  for (const cell of [...activityButton(1).children].slice(1, 3)) {
+    assert.ok(cell.classList.contains('shrink-0'), `"${cell.textContent}" can shrink`)
+  }
+
+  // Commit 3 has type null.
+  assert.equal(activityRow(3).querySelector('.pm-type'), null, 'a commit without a type has a chip')
+  assert.equal(activityButton(3).children[0].textContent, 'alpha')
+  assert.ok(filterChips().every(chip => chip.textContent !== ''), 'a null type has a filter chip')
+  assertNoWrites()
+})
+
+await scenario('O: only commits younger than 10 minutes are highlighted', async () => {
+  const [first, ...rest] = ACTIVITY.commits
+  const aged = (commit, minutes) => ({ ...commit, date: isoAgo(minutes * 60_000) })
+
+  stubs.set(`GET ${ACTIVITY_PATH}`, { ...ACTIVITY, commits: [aged(first, 0), aged(rest[0], 9), aged(rest[1], 11), rest[2]] })
+  await mountActivity()
+
+  assert.deepEqual(activityRows().map(row => row.getAttribute('data-fresh')), ['true', 'true', null, null])
+  assert.ok(activityRow(0).textContent.includes('just now'), 'a new commit does not read "just now"')
+})
+
+await scenario('O: a subject is one fading line with the full text in its title', async () => {
+  stubs.set(`GET ${ACTIVITY_PATH}`, { ...ACTIVITY, commits: [{ ...ACTIVITY.commits[1], subject: LONG_SUBJECT }] })
+  await mountActivity()
+
+  const [subject] = leavesWith(LONG_SUBJECT)
+
+  assert.equal(
+    subject.getAttribute('title'),
+    `${LONG_SUBJECT} — ${ACTIVITY.commits[1].author}, ${ACTIVITY.commits[1].short}, ${intlAge(-3, 'hour')}`
+  )
+})
+
+await scenario('O: clicking a row shows its coloured diff, one commit at a time', async () => {
+  stubs.set(`GET ${activityDiffPath(0)}`, commitPayload(COMMIT_DIFF))
+  stubs.set(
+    `GET ${activityDiffPath(1)}`,
+    commitPayload('diff --git a/b.txt b/b.txt\n--- a/b.txt\n+++ b/b.txt\n@@ -0,0 +1 @@\n+second commit\n')
+  )
+  await mountActivity()
+  restLog.length = 0
+  await click(activityButton(0))
+
+  assert.deepEqual(restLog.map(call => `${call.method} ${call.path}`), [`GET ${activityDiffPath(0)}`])
+  assert.equal(activityButton(0).getAttribute('aria-expanded'), 'true')
+  assert.deepEqual(linesOf('pm-diff-add'), ['+new line'])
+  assert.deepEqual(linesOf('pm-diff-del'), ['-old line'])
+  assert.deepEqual(linesOf('pm-diff-hunk'), ['@@ -1,2 +1,2 @@'])
+  assert.ok(activityRow(0).querySelector('pre'), 'the diff is not below its own row')
+
+  await click(activityButton(1))
+
+  assert.equal(activityButton(0).getAttribute('aria-expanded'), 'false', 'the first commit stayed open')
+  assert.equal(container.querySelectorAll('pre').length, 1, 'two commit diffs are open')
+  assert.deepEqual(linesOf('pm-diff-add'), ['+second commit'])
+
+  await click(activityButton(1))
+
+  assert.equal(activityButton(1).getAttribute('aria-expanded'), 'false')
+  assert.equal(container.querySelector('pre'), null, 'a second click did not close the diff')
+  assertNoWrites()
+})
+
+await scenario('O: the same hash in two repos is two rows, and a late diff for the other one is dropped', async () => {
+  const pending = []
+  const later = () => new Promise(resolve => pending.push(resolve))
+  const { hash, short } = ACTIVITY.commits[0]
+  const commits = [ACTIVITY.commits[0], { ...ACTIVITY.commits[1], hash, short }]
+
+  stubs.set(`GET ${ACTIVITY_PATH}`, { ...ACTIVITY, commits })
+  for (const { repo } of commits) stubs.set(`GET /projects/${repo}/commits/${hash}/diff`, later)
+  await mountActivity()
+  await click(activityButton(0))
+  await click(activityButton(1))
+
+  assert.equal(container.querySelectorAll('li button[aria-expanded="true"]').length, 1, 'both clones opened')
+
+  pending[0](commitPayload('diff --git a/x b/x\n@@ -0,0 +1 @@\n+late\n'))
+  await flush()
+  assert.ok(text().includes('Loading commit…'), 'a late diff of another repo was shown')
+
+  pending[1](commitPayload('diff --git a/x b/x\n@@ -0,0 +1 @@\n+on time\n'))
+  await flush()
+  assert.deepEqual(linesOf('pm-diff-add'), ['+on time'])
+})
+
+await scenario('O: a long commit diff grows by 400 lines per click', async () => {
+  const added = Array.from({ length: 648 }, (_, i) => `+line ${i}`)
+
+  stubs.set(
+    `GET ${activityDiffPath(0)}`,
+    commitPayload(['diff --git a/big.txt b/big.txt', '@@ -0,0 +1,648 @@', ...added, ''].join('\n'))
+  )
+  await mountActivity()
+  await click(activityButton(0))
+  assert.equal(diffLineCount(), 200)
+
+  await click(byText('Show more (450 more lines)'))
+  assert.equal(diffLineCount(), 600)
+  assert.equal(callsTo('GET', activityDiffPath(0)).length, 1, 'Show more requested the diff again')
+})
+
+await scenario('O: type chips combine, the repo select narrows, Clear resets', async () => {
+  await mountActivity()
+
+  assert.deepEqual(filterChips().map(chip => chip.textContent), ['docs', 'feat', 'fix'])
+  assert.deepEqual([...repoSelect().options].map(option => option.textContent), ['All repos', ...ACTIVITY.repos])
+  assert.equal(byText('Clear'), undefined, 'Clear is offered without a filter')
+
+  await click(filterChip('fix'))
+  assert.equal(filterChip('fix').getAttribute('aria-pressed'), 'true')
+  assert.deepEqual(rowSubjects(), subjectsOf(1, 4))
+
+  await click(filterChip('feat'))
+  assert.deepEqual(rowSubjects(), subjectsOf(0, 1, 4, 5))
+
+  await choose(repoSelect(), 'gamma')
+  assert.deepEqual(rowSubjects(), subjectsOf(4, 5))
+
+  await click(byText('Clear'))
+  assert.deepEqual(rowSubjects(), ACTIVITY.commits.map(commit => commit.subject))
+  assert.deepEqual(pressedChips(), [])
+  assert.equal(repoSelect().value, '')
+  assert.equal(byText('Clear'), undefined, 'Clear stayed after the reset')
+  assert.deepEqual(paneStorage.get('activityFilters'), { repo: '', types: [] }, 'the reset was not stored')
+
+  await choose(repoSelect(), 'alpha')
+  assert.deepEqual(rowSubjects(), subjectsOf(0, 3))
+  assertNoWrites()
+})
+
+await scenario('O: the filters are sent to the server and are part of the query key', async () => {
+  const asked = () => activityCalls()
+  const keyOf = () => JSON.stringify(activityQueries().at(-1).queryKey)
+
+  await mountActivity()
+  assert.deepEqual(asked(), [ACTIVITY_PATH])
+  const unfiltered = keyOf()
+
+  await click(filterChip('fix'))
+  assert.equal(asked().at(-1), `${ACTIVITY_PATH}&type=fix`)
+  const fixKey = keyOf()
+
+  // The types are sent in one fixed order, whatever order they were picked in.
+  await click(filterChip('feat'))
+  assert.equal(asked().at(-1), `${ACTIVITY_PATH}&type=feat,fix`)
+  await click(filterChip('feat'))
+  await click(filterChip('docs'))
+  assert.equal(asked().at(-1), `${ACTIVITY_PATH}&type=docs,fix`)
+  await click(filterChip('docs'))
+  assert.equal(keyOf(), fixKey, 'the same filter has a different query key')
+
+  await choose(repoSelect(), 'gamma')
+  assert.equal(asked().at(-1), `${ACTIVITY_PATH}&type=fix&repo=gamma`)
+  assert.notEqual(keyOf(), fixKey, 'the repo is not in the query key')
+  assert.deepEqual(rowSubjects(), subjectsOf(4))
+
+  await click(byText('Clear'))
+  assert.equal(asked().at(-1), ACTIVITY_PATH)
+  assert.equal(keyOf(), unfiltered)
+  assert.deepEqual(rowSubjects(), ACTIVITY.commits.map(commit => commit.subject))
+  // The chips seen before stay on offer after a filtered read.
+  assert.deepEqual(filterChips().map(chip => chip.textContent), ['docs', 'feat', 'fix'])
+  assertNoWrites()
+})
+
+await scenario('O: a stored filter is sent on the first read', async () => {
+  await mountActivity({ activityFilters: { repo: 'beta', types: ['fix'] } })
+
+  assert.deepEqual(activityCalls(), [`${ACTIVITY_PATH}&type=fix&repo=beta`])
+  assert.deepEqual(rowSubjects(), subjectsOf(1))
+})
+
+await scenario('O: a rare type or a quiet repo behind newer commits is still shown', async () => {
+  // The unfiltered newest 100 hold only timer commits, as with a busy repo.
+  const [timer] = ACTIVITY.commits
+  const busy = Array.from({ length: 3 }, (_, i) => ({ ...timer, hash: `${i}`.repeat(40), short: `${i}`.repeat(7), subject: `routine: tick ${i}`, type: 'routine' }))
+  const request = { ...ACTIVITY.commits[1], subject: 'request: old agent change', type: 'request' }
+  const quiet = { ...ACTIVITY.commits[4], repo: 'quiet', subject: 'feat: quiet one', type: 'feat' }
+
+  stubs.set(`GET ${ACTIVITY_PATH}`, { ...ACTIVITY, commits: busy, repos: ['busy', 'quiet'] })
+  stubs.set(`GET ${ACTIVITY_PATH}&type=request`, { ...ACTIVITY, commits: [request], repos: ['busy', 'quiet'] })
+  stubs.set(`GET ${ACTIVITY_PATH}&repo=quiet`, { ...ACTIVITY, commits: [quiet], repos: ['busy', 'quiet'] })
+  await mountActivity()
+
+  assert.deepEqual(rowSubjects(), busy.map(commit => commit.subject))
+  assert.deepEqual(filterChips().map(chip => chip.textContent), ['routine'], 'no chip for request before it was seen')
+
+  await mountActivity({ activityFilters: { repo: '', types: ['request'] } })
+  assert.deepEqual(rowSubjects(), ['request: old agent change'])
+
+  await mountActivity()
+  await choose(repoSelect(), 'quiet')
+  assert.deepEqual(rowSubjects(), ['feat: quiet one'])
+  assert.ok(!text().includes('No commits match'), 'a quiet repo was reported as empty')
+})
+
+await scenario('O: a filter with no commits says so, and Clear brings the list back', async () => {
+  stubs.set(`GET ${ACTIVITY_PATH}&type=fix&repo=alpha`, { ...ACTIVITY, commits: [] })
+  await mountActivity()
+  await click(filterChip('fix'))
+  await choose(repoSelect(), 'alpha')
+
+  assert.ok(text().includes('No commits match the filters.'))
+  assert.ok(!text().includes('No activity yet.'))
+
+  await click(byText('Clear'))
+  assert.equal(rowSubjects().length, ACTIVITY.commits.length)
+})
+
+await scenario('O: the tab and the filters are stored and restored', async () => {
+  await mount({ pane: true })
+  await click(tab('Activity'))
+  await click(filterChip('fix'))
+  await choose(repoSelect(), 'beta')
+
+  assert.equal(paneStorage.get('paneView'), 'activity')
+  assert.deepEqual(paneStorage.get('activityFilters'), { repo: 'beta', types: ['fix'] })
+
+  await mount({ keepUiState: true, pane: true })
+
+  assert.equal(selectedTab(), 'Activity')
+  assert.deepEqual(pressedChips(), ['fix'])
+  assert.equal(repoSelect().value, 'beta')
+  assert.deepEqual(rowSubjects(), subjectsOf(1))
+
+  await click(tab('Projects'))
+  await mount({ keepUiState: true, pane: true })
+  assert.equal(selectedTab(), 'Projects')
+})
+
+await scenario('O: invalid stored values mean Projects and no filters', async () => {
+  for (const activityFilters of [
+    null,
+    'fix',
+    ['fix'],
+    { repo: 'beta', types: 'fix' },
+    { repo: 'beta', types: ['fix', 7] },
+    { repo: null, types: ['fix'] },
+    { types: ['fix'] }
+  ]) {
+    await mountActivity({ activityFilters })
+
+    const shape = JSON.stringify(activityFilters)
+
+    assert.deepEqual(pressedChips(), [], `a type filter was taken from ${shape}`)
+    assert.equal(repoSelect().value, '', `a repo filter was taken from ${shape}`)
+    assert.equal(rowSubjects().length, ACTIVITY.commits.length, `rows are hidden by ${shape}`)
+  }
+
+  await mountActivity({ paneView: 'settings' })
+  assert.equal(selectedTab(), 'Projects')
+})
+
+await scenario('O: stored filters that left the data can still be switched off', async () => {
+  await mountActivity({ activityFilters: { repo: 'gone', types: ['perf'] } })
+
+  assert.ok(text().includes('No commits match the filters.'), 'hidden commits are not explained')
+  assert.deepEqual(pressedChips(), ['perf'])
+  assert.equal(repoSelect().value, 'gone', 'the select hides the active repo filter')
+
+  await click(filterChip('perf'))
+  assert.equal(filterChip('perf'), undefined, 'a type that is neither stored nor in the data has a chip')
+
+  await choose(repoSelect(), '')
+  assert.equal(rowSubjects().length, ACTIVITY.commits.length)
+})
+
+await scenario('O: loading, empty, partly failed and failed reads each say so', async () => {
+  let answer
+  const alert = () => container.querySelector('[role="alert"]')?.textContent
+
+  stubs.set(`GET ${ACTIVITY_PATH}`, () => new Promise(resolve => (answer = resolve)))
+  await mountActivity()
+  assert.ok(text().includes('Loading activity…'), 'the loading state is not shown')
+  answer({ ...ACTIVITY, commits: [], repos: [] })
+  await flush()
+  assert.ok(text().includes('No activity yet.'), 'the empty state is not shown')
+  assert.ok(!text().includes('Loading activity…') && !text().includes('Could not read'))
+
+  stubs.set(`GET ${ACTIVITY_PATH}`, { ...ACTIVITY, failed: ['delta', 'epsilon'] })
+  await mountActivity()
+  assert.ok(text().includes('Could not read: delta, epsilon'), 'the unreadable repos are not named')
+  assert.equal(rowSubjects().length, ACTIVITY.commits.length, 'the readable commits are missing')
+  assert.equal(alert(), undefined)
+
+  stubs.set(`GET ${ACTIVITY_PATH}`, () => {
+    throw new Error('503: {"detail":"scan unavailable"}')
+  })
+  await mountActivity()
+  assert.equal(alert(), 'scan unavailable')
+  assert.ok(!text().includes('No activity yet.'), 'a failed read also claims there is no activity')
+})
+
+await scenario('O: Refresh is the only write in the Activity tab', async () => {
+  await mountActivity()
+  await click(activityButton(0))
+  await click(filterChip('feat'))
+  await choose(repoSelect(), 'alpha')
+  await click(byText('Clear'))
+  assertNoWrites()
+
+  await click(byLabel('Refresh projects'))
+  assert.deepEqual(
+    restLog.filter(call => call.method !== 'GET').map(call => `${call.method} ${call.path}`),
+    ['POST /projects/refresh']
+  )
+  assert.deepEqual(client.invalidations, [['pm']], 'Refresh did not refetch every pane query')
+})
+
+await scenario('O: the pane works on a host without ctx.storage', async () => {
+  pluginCtx.storage = undefined
+  try {
+    await mount({ pane: true })
+    assert.equal(selectedTab(), 'Projects')
+    await click(tab('Activity'))
+    await click(filterChip('fix'))
+    assert.deepEqual(rowSubjects(), subjectsOf(1, 4))
+  } finally {
+    pluginCtx.storage = paneStorage
+  }
+})
+
+await scenario('O: the Activity CSS is injected and uses theme variables', async () => {
+  document.getElementById('pm-desktop-style')?.remove()
+  await mountActivity()
+
+  const css = document.getElementById('pm-desktop-style')?.textContent ?? ''
+  const rule = selector => css.split('\n').find(line => line.startsWith(`${selector}{`)) ?? ''
+
+  assert.match(rule('.pm-type'), /--pm-c:var\(--ui-/, 'an unlisted type has no default colour')
+  for (const type of ['request', 'feat', 'fix', 'system', 'routine', 'init', 'revert']) {
+    assert.match(rule(`.pm-type[data-type="${type}"]`), /--pm-c:.*var\(--ui-/, `${type} has no theme colour`)
+  }
+
+  const fresh = [...activityRow(0).classList].map(name => rule(`.${name}[data-fresh="true"]`)).join('')
+
+  assert.match(fresh, /background:color-mix\(in srgb,var\(--ui-accent/, 'a fresh row has no tint')
 })
 
 // ── report ──────────────────────────────────────────────────────────────────
