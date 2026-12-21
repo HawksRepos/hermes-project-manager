@@ -27,6 +27,18 @@ button re-scans), and expands a project to show live changed files, inline diffs
 and recent commits (click a commit for its coloured diff). Set the polling interval in **Settings → Plugins**; for any
 git action, use the panel's link to the full page.
 
+The pane has two tabs. **Projects** is the list above. **Activity** is one live
+timeline of the newest commits from every project, newest first (all local
+branches, so work on feature branches and worktrees shows too). Each row has a
+coloured type chip taken from the subject's leading word (`feat:`, `fix:`,
+`request:`, `system:`, `routine:`, `init:` and the other conventional-commit
+types; any other subject has no chip), the repo, the age and the subject on one
+faded line (hover for the full text, author and short hash). Commits younger
+than 10 minutes are highlighted. Click a row for its coloured commit diff. Filter
+by type chips and by repo; the filters and the chosen tab are remembered in
+`ctx.storage`. The Activity tab polls on the same interval as the Projects tab,
+only while it is shown. It is read-only: it runs `git log` and nothing else.
+
 ## Requirements
 
 - Hermes Agent with Hermes Dashboard or Hermes Desktop.
@@ -219,6 +231,7 @@ Mounted under `/api/plugins/project-manager` by Hermes; at the root standalone.
 | `POST` | `/projects/{name}/git/discard` | `{filepath}` | same; `deleted` true only when the file is gone |
 | `GET` | `/projects/{name}/git/diff?file=` | — | `{success, filepath, worktree_diff, staged_diff, binary, truncated, message}` |
 | `GET` | `/projects/{name}/commits/{sha}/diff` | — | `{success, sha, diff, truncated, message}`; read-only, `sha` is 7-40 hex characters |
+| `GET` | `/activity?limit=&since=&type=&repo=` | `limit` 1-200 (default 50), `since` ISO 8601, `type` and `repo` comma separated | `{commits: [{repo, hash, short, subject, author, date, type}], repos, failed, skipped, limit}`; read-only, newest first across all projects |
 
 `worktree_diff` and `staged_diff` are snake_case on the wire, deliberately.
 
@@ -342,12 +355,12 @@ docs/assets/              screenshots
 
 ```bash
 # backend endpoints
-python3 -m pytest dashboard/test_git_*_endpoint.py dashboard/test_pull_stale_lock.py -q
+python3 -m pytest dashboard/test_git_*_endpoint.py dashboard/test_pull_stale_lock.py dashboard/test_activity_endpoint.py -q
 
 # desktop: renders the shipped plugin.js and drives its real handlers
 cd desktop && node plugin.single.mjs          # 15 checks
 cd desktop && node test_working_tree.mjs      # 12 scenarios
-cd desktop && node test_parity.mjs            # 40 scenarios
+cd desktop && node test_parity.mjs            # 70 scenarios
 cd desktop && python3 test_api_paths.py
 
 # syntax gates for the two hand-written bundles

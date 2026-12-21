@@ -113,6 +113,35 @@ class CommitListResponse(BaseModel):
     commits: List[CommitItem] = Field(default_factory=list)
 
 
+class ActivityItem(BaseModel):
+    """One commit in the cross-project activity feed."""
+
+    repo: str = Field(..., description="Project name the commit belongs to")
+    hash: str = Field(..., description="Full commit SHA")
+    short: str = Field(..., description="First 7 characters of the SHA")
+    subject: str = Field(..., description="First line of the commit message")
+    author: str = Field(..., description="Commit author name")
+    date: str = Field(..., description="Committer date, ISO 8601 as printed by git")
+    type: Optional[str] = Field(
+        None, description="Recognised commit type (feat, fix, ...), else null"
+    )
+
+
+class ActivityResponse(BaseModel):
+    """Response payload for the cross-project activity feed."""
+
+    commits: List[ActivityItem] = Field(default_factory=list)
+    repos: List[str] = Field(
+        default_factory=list,
+        description="Every project considered, sorted; not narrowed by filters",
+    )
+    failed: List[str] = Field(
+        default_factory=list, description="Projects whose log could not be read"
+    )
+    skipped: int = Field(0, description="Projects left out by the scan cap")
+    limit: int = Field(..., description="Effective (clamped) commit limit")
+
+
 class BranchItem(BaseModel):
     """Single branch representation returned by the API."""
 

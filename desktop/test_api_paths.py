@@ -48,13 +48,27 @@ def _plugin_source() -> str:
         return fh.read()
 
 
+def _served_paths(router) -> set[str]:
+    """The path of every route on `router`, included routers too."""
+    paths = set()
+    for route in router.routes:
+        # Newer FastAPI keeps an include_router() as one nested entry.
+        nested = getattr(route, "original_router", None)
+        if nested is not None:
+            paths |= _served_paths(nested)
+        else:
+            paths.add(getattr(route, "path", ""))
+    return paths
+
+
 def route_paths() -> set[str]:
-    """Every '/projects...' route the router serves, in FastAPI path form."""
-    return {
-        r.path
-        for r in plugin_api.router.routes
-        if getattr(r, "path", "").startswith("/projects")
-    }
+    """Every route the router serves, in FastAPI path form."""
+    return _served_paths(plugin_api.router)
+
+
+def _anonymous(path: str) -> str:
+    """`path` with its parameter names dropped: only their position matters."""
+    return re.sub(r"\{[^{}]*\}", "{}", path)
 
 
 def _first_arg(expr: str) -> str:
@@ -93,11 +107,13 @@ def _route_form(raw: str) -> str:
     """A door() path argument as a FastAPI route path.
 
     `${proj(name)}` is the one helper that builds a project path, so it maps to
-    the router's `{name}`; anything else interpolated into the path is a value
+    the router's `{name}` (`wtPath(name)` adds `/worktrees` to it); anything else interpolated into the path is a value
     we cannot name, so it becomes a `{param}` placeholder.
     """
     if re.fullmatch(r"proj\([^)]*\)", raw):
         return "/projects/{name}"
+    if raw == "wtPath(name)":
+        return "/projects/{name}/worktrees"
 
     if raw.startswith("`") and raw.endswith("`"):
         raw = raw[1:-1]
@@ -105,6 +121,7 @@ def _route_form(raw: str) -> str:
         raw = raw[1:-1]
 
     path = raw.split("?")[0].replace("${proj(name)}", "/projects/{name}")
+    path = path.replace("${wtPath(name)}", "/projects/{name}/worktrees")
     path = re.sub(r"\$\{[^{}]*\}", "{param}", path)
 
     return path if path.startswith("/") else f"/{path}"
@@ -117,11 +134,9 @@ def called_paths() -> set[str]:
 
     # A regex that silently stops matching would leave this empty and make the
     # route assertion vacuously true — so the count is pinned to what is there.
-    # Six live doors. It was 13 before the dead ones were deleted (fetchProject,
-    # fetchBranches, fetchCommits, gitPull, gitPush, gitCommit, gitStash — none
-    # of them called); a seventh would mean a new REST call to declare here.
-    assert len(args) == 6, (
-        f"expected 6 door() calls in plugin.js, found {len(args)} — the "
+    # A new REST call in plugin.js means a new number here.
+    assert len(args) == 27, (
+        f"expected 27 door() calls in plugin.js, found {len(args)} — the "
         f"extraction drifted or a REST door was added without a route check: {args}"
     )
 
@@ -143,8 +158,8 @@ def test_every_called_path_is_a_real_route() -> None:
     literals, and the one `${action}` hole fileOp fills for all three ops —
     rather than restated here, so a typo in the plugin cannot pass.
     """
-    routes = route_paths()
-    missing = sorted(p for p in called_paths() if p not in routes)
+    routes = {_anonymous(p) for p in route_paths()}
+    missing = sorted(p for p in called_paths() if _anonymous(p) not in routes)
     assert not missing, f"plugin.js calls routes the router does not serve: {missing}"
 
 
@@ -167,6 +182,11 @@ def test_diff_and_fetch_paths_are_present() -> None:
     routes = route_paths()
     assert "/projects/{name}/git/diff" in routes
     assert "/projects/{name}/git/fetch" in routes
+
+
+def test_activity_path_is_wired() -> None:
+    assert "/activity" in called_paths(), "plugin.js never calls /activity"
+    assert "/activity" in route_paths(), "router has no /activity route"
 
 
 def test_no_path_traversal_is_possible() -> None:

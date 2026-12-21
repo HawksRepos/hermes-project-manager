@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import List, Optional
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
@@ -41,6 +41,8 @@ sys.modules.pop("docker_status", None)
 from cache import cache
 from docker_status import has_docker, list_running_stacks, match_project
 from models import (
+    ActivityItem,
+    ActivityResponse,
     ProjectItem,
     ProjectListResponse,
     CommitItem,
@@ -520,8 +522,13 @@ def _run_git(
     argv: list[str],
     *,
     timeout: float,
+    cleanup_lock: bool = True,
 ) -> subprocess.CompletedProcess:
     """Run ``git -C <path> <argv...>`` with its own process group.
+
+    ``cleanup_lock=False`` skips the stale ``index.lock`` removal after a
+    timeout. Read-only callers (the activity feed) use it, because a lock
+    may belong to a live commit and a reader must not touch it.
 
     ``start_new_session=True`` makes the child the leader of a new
     process group so a caller that needs to abort (on timeout, on
@@ -557,7 +564,8 @@ def _run_git(
                 pass
         # Best-effort stale-lock recovery; the helper swallows its own
         # errors so callers don't have to.
-        _cleanup_stale_lock(path)
+        if cleanup_lock:
+            _cleanup_stale_lock(path)
         raise
     return subprocess.CompletedProcess(
         args=proc.args, returncode=proc.returncode, stdout=stdout, stderr=stderr
@@ -1869,6 +1877,197 @@ async def git_commit_diff(
         log.exception("git_commit_diff: unexpected error for name=%s", name)
         return _err(
             500, "GIT_COMMIT_DIFF_FAILED", f"Unexpected error: {type(exc).__name__}"
+        )
+
+
+# ---------------------------------------------------------------------------
+# Activity feed (all projects)
+# ---------------------------------------------------------------------------
+
+ACTIVITY_COMMIT_TYPES = frozenset(
+    {
+        "request",
+        "fix",
+        "system",
+        "routine",
+        "init",
+        "feat",
+        "docs",
+        "chore",
+        "refactor",
+        "test",
+        "perf",
+        "build",
+        "ci",
+        "style",
+        "revert",
+    }
+)
+ACTIVITY_MAX_LIMIT = 200
+ACTIVITY_MAX_REPOS = 200
+ACTIVITY_CONCURRENCY = 8
+ACTIVITY_GIT_TIMEOUT = 5
+
+_COMMIT_TYPE_RE = re.compile(r"^\s*([A-Za-z]+)(\([^)]*\))?!?:")
+
+
+def _commit_type(subject: str) -> str | None:
+    """Return the recognised type prefix of *subject*, or ``None``."""
+    match = _COMMIT_TYPE_RE.match(subject)
+    if match is None:
+        return None
+    word = match.group(1).lower()
+    return word if word in ACTIVITY_COMMIT_TYPES else None
+
+
+def _parse_iso_utc(value: str) -> datetime | None:
+    """Parse an ISO 8601 timestamp to aware UTC (naive means UTC)."""
+    value = value.strip()
+    if value.endswith("Z"):  # fromisoformat rejects "Z" before Python 3.11
+        value = value[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(value)
+        if parsed.tzinfo is None:
+            return parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        return None
+
+
+def _csv_param(value: str | None) -> set[str]:
+    """Split a comma separated query value, dropping blanks."""
+    return {part.strip() for part in (value or "").split(",") if part.strip()}
+
+
+def _repo_activity(
+    repo: str, path: str | None, limit: int, since: datetime | None
+) -> list[ActivityItem] | None:
+    """Return the newest commits on any branch of one repo.
+
+    ``None`` means the repo could not be read. Never raises, so one broken
+    repo cannot fail the whole feed.
+    """
+    try:
+        if not path or not os.path.isdir(path):
+            return None
+        argv = [
+            "log",
+            "--branches",
+            "-n",
+            str(limit),
+            "--no-color",
+            "--format=%H%x1f%an%x1f%cI%x1f%s",
+        ]
+        if since is not None:
+            argv.append(f"--since={since.isoformat()}")
+        # cleanup_lock=False: a read-only log must never delete an index.lock
+        # that a live commit in the same repo may hold.
+        result = _run_git(
+            path, argv, timeout=ACTIVITY_GIT_TIMEOUT, cleanup_lock=False
+        )
+        if result.returncode != 0:
+            return None
+        # Exit 0 with no output is a repo with no commits (or none since the
+        # bound): fine, not a failure.
+
+        items: list[ActivityItem] = []
+        # Not splitlines(): it also breaks on characters valid in a subject.
+        for line in result.stdout.split("\n"):
+            parts = line.split("\x1f", 3)
+            if len(parts) != 4:
+                continue
+            sha, author, date, subject = parts
+            items.append(
+                ActivityItem(
+                    repo=repo,
+                    hash=sha,
+                    short=sha[:7],
+                    subject=subject,
+                    author=author,
+                    date=date,
+                    type=_commit_type(subject),
+                )
+            )
+        return items
+    except Exception as exc:
+        log.warning("activity: cannot read repo %s: %s", repo, type(exc).__name__)
+        return None
+
+
+@router.get("/activity", response_model=ActivityResponse)
+async def get_activity(
+    limit: int = 50,
+    since: Optional[str] = None,
+    types: Optional[str] = Query(None, alias="type"),
+    repo: Optional[str] = None,
+) -> ActivityResponse:
+    """Return the newest commits of every project, newest first.
+
+    Read-only: only ``git log`` is run. A repo that cannot be read is listed
+    in ``failed`` and does not fail the request.
+    """
+    limit = max(1, min(limit, ACTIVITY_MAX_LIMIT))
+    since_dt: datetime | None = None
+    if since is not None:
+        since_dt = _parse_iso_utc(since)
+        if since_dt is None:
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid 'since': expected an ISO 8601 timestamp",
+            )
+    wanted_types = _csv_param(types)
+    wanted_repos = _csv_param(repo)
+
+    try:
+        # Keyed by (name, path): a tie on scanned_at yields duplicate rows.
+        projects = list(
+            dict.fromkeys(
+                (row["project_name"], row.get("path"))
+                for row in list_all_latest_scans()
+            )
+        )
+        skipped = max(0, len(projects) - ACTIVITY_MAX_REPOS)
+        projects = projects[:ACTIVITY_MAX_REPOS]
+        selected = [p for p in projects if not wanted_repos or p[0] in wanted_repos]
+
+        semaphore = asyncio.Semaphore(ACTIVITY_CONCURRENCY)
+
+        async def _scan(name: str, path: str | None) -> list[ActivityItem] | None:
+            async with semaphore:
+                return await asyncio.to_thread(
+                    _repo_activity, name, path, limit, since_dt
+                )
+
+        results = await asyncio.gather(*(_scan(*project) for project in selected))
+
+        failed: set[str] = set()
+        ranked: list[tuple[tuple, ActivityItem]] = []
+        for (name, _), items in zip(selected, results):
+            if items is None:
+                failed.add(name)
+                continue
+            for item in items:
+                if wanted_types and (item.type or "other") not in wanted_types:
+                    continue
+                date = _parse_iso_utc(item.date)
+                if since_dt is not None and (date is None or date < since_dt):
+                    continue
+                # Newest first; an unparseable date sorts last.
+                age = (1, 0.0) if date is None else (0, -date.timestamp())
+                ranked.append(((age, item.repo, item.hash), item))
+        ranked.sort(key=lambda entry: entry[0])
+
+        return ActivityResponse(
+            commits=[item for _, item in ranked[:limit]],
+            repos=sorted({name for name, _ in projects}),
+            failed=sorted(failed),
+            skipped=skipped,
+            limit=limit,
+        )
+    except Exception as exc:
+        log.exception("get_activity: unexpected error")
+        raise HTTPException(
+            status_code=500, detail=f"Unexpected error: {type(exc).__name__}"
         )
 
 
